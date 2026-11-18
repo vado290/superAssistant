@@ -114,7 +114,7 @@ async def test_resumed_turn_sends_only_what_changed(kernel, sim, dispatcher, fak
     assert "## Updated documents" in third and "2 个测试失败" in third and "给团队看" not in third
 
 
-async def test_config_change_resends_role_and_skills(kernel, sim, dispatcher, fake_harness, project_files):
+async def test_s22_config_change_between_turns(kernel, sim, dispatcher, fake_harness, project_files):
     role = project_files / "agents" / "pm" / "role.md"
     reply = {"outcome": "completed", "summary": "完成", "questions": [], "document": None}
     _, fresh, resumed = await ask_then_answer(kernel, sim, dispatcher, fake_harness, reply,

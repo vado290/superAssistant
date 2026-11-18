@@ -505,7 +505,8 @@ async def test_resource_shape_and_permissions_roundtrip(kernel, release, shape):
     assert all(su._manifest(t) == su._manifest(su._stamp(old, old)) for t in trees(kernel, release).values())
 
 
-async def test_directory_contract_first_adoption_in_isolated_projects(kernel, kernel_settings):
+async def test_real_0459_directory_contract_first_adoption_in_isolated_projects(kernel, kernel_settings):
+    """Real 0.45.9 upgrade evidence; deterministic adoption/rollback is covered by the release fixture tests."""
     # Read trusted release bytes; all extraction/application targets are temporary test project roots.
     base = Path('/home/v/AI/assistant-data/runtime/wheels/20261021-083542/assistant_kernel-0.45.9-py3-none-any.whl')
     if not base.is_file(): pytest.skip('Historical release fixture unavailable on this host')

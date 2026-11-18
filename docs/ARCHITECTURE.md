@@ -83,12 +83,117 @@ bootstrap. The platform project is kind kernel, never a portfolio business targe
 | `i18n.py` | text and language rules (ROUND6): interface text from `i18n/en.yaml`, the English headings Kernel parses (older Chinese headings still found), contract placeholders (`{{heading:key}}`), the language note that makes models reply in the user's language |
 | `sql/` | migrations, applied in order, never edited after applying |
 
+## Contract and interface boundaries
+
+The packaged v1.2 registry is a pinned schema/library surface, not the catalogue used to register current MCP tools or HTTP routes.
+`services/contracts.py:ContractRegistry` verifies manifest hashes, resolves document selectors and validates explicitly requested
+schemas. Its current consumers include the v3 document reader (`services/document_runtime.py:TaskDocumentService.read`) and
+schedule-definition validation (`services/validation_runner.py:_validate_schedule`). Neither consumer registers public tools.
+Keep the pinned JSON and manifest unchanged when correcting interface documentation.
+
+The current MCP surface is defined by `core/tools.py:build_server`, selected by `core/executors/common.py:effective_tools` and
+exposed through `harness/mcp_config.py:compile_mcp`. Registration filters the invocation allowlist; initialization, project scope
+and the current Run lease are enforced by the tool wrapper. Successful tool output is not human approval. The 35 source
+registrations are a union, not the number exposed to every invocation. HTTP routes are explicitly mounted by `api/main.py`
+from `api/dashboard.py` and `api/host.py`; MCP names do not automatically become HTTP endpoints.
+
+### Registry-to-implementation reconciliation (0.46.5)
+
+The 39 `registry-v12.json.public_interfaces` names have the dispositions below. **Retained definition** means that no current
+public entry point implements that named v1.2 contract in this tree; it does not assert that the feature was once implemented,
+is promised for a future release, or is absent from all internal code. **Retired** is supported by `docs/ROUND4_PLAN.md` section 3.
+Related implementations are navigation aids, not aliases or evidence of schema compatibility.
+
+| Registry interface | Current disposition and relevant implementation |
+|---|---|
+| assess_external_directory | Retained definition; no current public directory-assessment contract. |
+| control_runtime_unit | Retained definition; `core/jobs.py` and `core/runtime.py` operate released manifests through a different protocol. |
+| control_schedule | Retained definition; current job controls are not the old ScheduleControlReceipt protocol. |
+| current_conversation_route | Retained definition; gateway routing does not expose the old RouteView interface. |
+| delete_candidate_file | Current same-name MCP; candidate receipt differs (see below). |
+| get_authorized_workspace | Current same-name MCP; workspace view differs (see below). |
+| get_project_map | Retired; current `map_lookup` searches the file index. |
+| get_system_config | Retained definition; configuration modules do not expose the old ConfigView contract. |
+| list_authorized_tree | Current same-name MCP; filtering semantics and result differ (see below). |
+| list_project_changes | Retired; `list_iterations` reads business iterations, not the old ChangePage contract. |
+| list_project_credentials | Retained definition; `list_credentials` returns current credential metadata, not the old view. |
+| list_recent_history | Current same-name MCP; project scope and result differ (see below). |
+| list_runtime_units | Retained definition; current manifest/job inventory is a different interface. |
+| list_schedule_ticks | Retained definition; no current public tick-page contract. |
+| list_schedules | Retained definition; no current public schedule-page contract. |
+| preview_schedule | Retained public definition; `services/schedule_time.py:preview` is internal arithmetic with different arguments. |
+| project_file_ops | Retained definition; separate workspace/candidate tools do not implement the old batch protocol. |
+| project_task_status | Retained definition; internal Kernel task queries are not this public contract. |
+| query_project_map | Retired; `map_lookup` is not the old component query protocol. |
+| query_project_operations | Retained definition; current operations/evolution flows do not expose the old OperationPage contract. |
+| queue_project_task | Retained definition; `core/kernel.py:Kernel.receive` is not the old task-admission protocol. |
+| read_authorized_file | Current same-name MCP; bounded file read, without general v1.2 request/return validation. |
+| read_change_diff | Retired; iteration/history tools do not expose the old DiffView contract. |
+| read_map_component | Retired; `map_lookup` does not return the old component view. |
+| read_project_document | Current same-name MCP; defaults and document view differ (see below). |
+| refresh_project_map | Retired; no current public map-refresh operation. |
+| register_runtime_unit | Retained definition; released `jobs.yaml` replaces this role through a different admission path. |
+| register_schedule | Retained definition; released job schedules are not the old registration contract. |
+| request_operation_report | Retained definition; no current public WorkRequestReceipt contract. |
+| resolve_runtime_config | Retained definition; current configuration resolution does not expose the old ConfigBinding contract. |
+| run_project_action | Retained definition; jobs and `host_submit` are not the old ExecutionAdmission contract. |
+| run_status | Retained definition; internal Run state is not a public v1.2 run-status endpoint. |
+| runtime_unit_status | Retained definition; runtime/service status uses the current manifest/job model. |
+| schedule_status | Retained definition; current job status is not the old schedule-status contract. |
+| set_operation_monitor_policy | Retained definition; no current public policy_ref protocol. |
+| submit_project_python | Retained definition; current script jobs do not implement PythonSubmitRequest. |
+| write_candidate_file | Current same-name MCP; candidate receipt differs (see below). |
+| write_operation_document | Retained definition; `edit_task_document` is a stage-bound draft operation, not this DocRef writer. |
+| write_runtime_document | Retained definition; current draft/candidate publication is not this DocRef writer. |
+
+Seven names overlap; six entries are explicitly retired; the other 26 are retained definitions without a matching current
+public contract. The seven overlapping names do not establish full compatibility:
+
+| Same-name MCP | Material v1.2 compatibility boundary |
+|---|---|
+| get_authorized_workspace | The current view omits old authority/profile/context/loading fields, adds stage_permissions, and supplies resource_guide only when requested. |
+| list_authorized_tree | The current view does not supply soft_filters_applied; include_soft_excluded does not alter current filtering and soft_excludes is empty. |
+| read_authorized_file | The success view has the old FileReadView fields, but the tool imposes a 2 MiB cap and clamps max_bytes; old Args schemas are not generally applied. |
+| write_candidate_file | The current receipt uses original_sha256 and lacks old expected_before_sha256, manifest_ref and status fields. |
+| delete_candidate_file | The receipt has the candidate-receipt differences above and does not return the old candidate/manifest Vault URIs. |
+| read_project_document | max_bytes has a current default; the current view lacks old actual_scope and coverage fields. |
+| list_recent_history | Both accepted scope values retain project-wide semantics; the current result lacks old project_id and withdrawn_sources_filtered fields and adds count/truncated. |
+
+The wrapper's `error_payload` uses exception-class error codes and does not supply the old ToolError effect_status/receipt_refs.
+Thus even matching success fields do not make a complete Returns contract compatible. Integrations must use the current
+signature, documented scope and implementation response, not infer compatibility from name equality.
+
+### Current MCP tools outside the v1.2 public registry
+
+These 28 tools complete the reverse mapping; the seven same-name tools above complete the 35-tool union.
+
+| Current owner | Tools |
+|---|---|
+| `core/project_access.py`, access requests via `core/kernel.py` | read_portfolio_snapshot, list_workspace_projects, list_accessible_projects, read_project_catalog, read_project_summary, list_project_history, list_project_documents, read_cross_project_document, list_project_tasks, request_project_access |
+| `core/drafts.py` | read_task_document, edit_task_document |
+| `core/kernel.py`, `core/iterlog.py` | list_iterations |
+| `core/host_operations.py` | host_capabilities, host_submit, host_status |
+| `core/skill_updates.py` | list_skill_updates |
+| `core/projectmap.py` | map_lookup |
+| `core/credentials.py` | list_credentials, get_credential |
+| `core/model_plan.py`, `core/model_gateway.py`, `core/models.py` | kernel_model_preflight, kernel_model_call, kernel_model_catalog |
+| `storage/project_runtime.py` | vault_list, vault_read_text |
+| `model_providers/volcengine.py` | volcengine_model_status, volcengine_generate, volcengine_ocr |
+
+When reviewing an interface change, reconcile both sets, inspect arguments/results and scope, and run the existing tests for
+the changed entry point. Do not enforce equality between the sets or introduce a second runtime registry for documentation.
+
 ## Dispatcher resource and recovery boundaries
 `CORE_MODEL_CAP` is a per-dispatcher limit for PM, Supervisor, triage and agent jobs. Script jobs and service
 restarts remain claimable when model capacity is full. This is not a cross-process model quota.
 Lease recovery rechecks expiry after locking the project and run. Script cancellation stops its POSIX process
 group and tolerates an already-exited group; this is cleanup, not a sandbox or proof that a disconnected writer
 has stopped. Automatic execution recipes remain outside this change's verified capability boundary.
+
+## Acceptance-test boundaries for the current core
+The S20 credential boundary is enforced by `Kernel.store_secret_answers`: the value is written to the project credential store, while the queued run input and recorded card/message/event paths receive only the `get_credential` note. The regression in `tests/core/test_scenarios.py` checks the value against the project store and scans the run input, messages, task events, runs and task ledger for the sentinel value.
+
+S22 is covered by `tests/core/test_pm_executor.py:test_s22_config_change_between_turns`, which changes the PM role file between two turns and verifies the resumed turn loads the new role and skills. S18 remains outside the current scope while no runtime product unit is published; its skip is explicit and does not assert that runtime questions are implemented. The real 0.45.9 directory-contract upgrade remains an environment-dependent evidence test; deterministic local adoption, blocking, preservation and rollback tests remain part of `tests/core/test_skill_updates.py`.
 
 ## Processes (supervisord in the AI container)
 `kernel-core-dispatcher`, `kernel-core-gateway`, `kernel-api` (health/version and the dashboard at `/dashboard`), plus

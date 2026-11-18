@@ -6,6 +6,7 @@ one cursor per active task, one open card per project.
 """
 from datetime import datetime, timedelta
 from copy import deepcopy
+import json
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -71,7 +72,7 @@ def test_review_needs_current_approvals(approval):
     task["approvals"].pop(approval)
     assert not rules.review_passed(task)
 
-deferred = pytest.mark.skip(reason="post-MVP: deferred by the MVP-first rule (see plan section 10)")
+deferred = pytest.mark.skip(reason="outside current scope: runtime product units are not enabled; revisit when a runtime unit is published")
 
 
 async def review_ready(kernel, sim):
@@ -576,10 +577,37 @@ async def test_s19_dispatcher_restart_mid_run(kernel, sim):
     await sim.assert_consistent()
 
 
-@phase3
-async def test_s20_credential_never_reaches_model_or_logs():
-    """Credential item → modal → stored in the credential store; value absent from model context,
-    logs and messages; PM resumes with 'provided'."""
+async def test_s20_credential_never_reaches_model_or_logs(kernel, sim, project_files):
+    """Credential answers are stored locally and recorded paths receive only a redacted note."""
+    from assistant_kernel.core import credentials
+
+    sentinel = "credential-sentinel-7f3b"
+    task_id = await start_task(kernel, sim, text="配置行情服务")
+    await execute_next(kernel, sim, task_id, "requirements")
+    question = {"id": "q1", "text": "请提供行情服务 Key", "credential": {"key": "market_key",
+                                                                       "service": "行情服务", "purpose": "查询行情"}}
+    sim.script("pm_turn", pm("needs_input", questions=[question]))
+    await sim.drain()
+    item = await sim.item("p1", task_id)
+    assert item["content"]["questions"][0]["credential"]["key"] == "market_key"
+
+    await kernel.act("p1", item["item_id"], "submit", {"answers": {"q1": sentinel}})
+    assert credentials.get(project_files, "market_key")["value"] == sentinel
+    run = await kernel.claim("w1")
+    assert run["input"]["answers"]["q1"] == "(saved as project credential market_key; read it with get_credential)"
+
+    async with kernel.db.tx() as c:
+        messages = list(await (await c.execute(
+            "SELECT body::text AS body FROM core.messages WHERE project_id='p1'"
+        )).fetchall())
+        events = list(await (await c.execute(
+            "SELECT payload::text AS payload FROM core.task_events WHERE task_id=%s", (task_id,)
+        )).fetchall())
+        runs = list(await (await c.execute(
+            "SELECT input::text AS input, result::text AS result FROM core.runs WHERE task_id=%s", (task_id,)
+        )).fetchall())
+    assert all(sentinel not in str(row) for row in messages + events + runs)
+    assert sentinel not in json.dumps(await kernel.task_ledger(task_id), ensure_ascii=False, default=str)
 
 
 async def test_s21_weekly_evolution_queues_once(kernel, sim):
@@ -596,12 +624,6 @@ async def test_s21_weekly_evolution_queues_once(kernel, sim):
     async with kernel.db.tx() as c:
         rows = await all_rows(c, "SELECT state, origin FROM core.tasks WHERE kind='evolution'")
     assert rows == [{"state": "queued", "origin": "schedule"}]
-
-
-@phase2
-async def test_s22_config_change_between_turns():
-    """Published agent package changes between turns → next turn loads the new config; nothing is
-    invalidated or rejected."""
 
 
 # ------------------------------------------------------------------ extra rules
