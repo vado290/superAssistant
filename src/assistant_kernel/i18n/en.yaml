@@ -303,9 +303,32 @@ mx.profile_noted: '📝 Noted in your user profile: {notes} (if this is wrong, j
 mx.attached: A task is already in progress; this message went to the PM as an addition to it.
 mx.starting: 'OK, starting on it: {goal}'
 mx.routed: This fits another project better and has been handed over.
+mx.handoff_review: Review the prepared handoff below. Nothing is sent until you approve it.
+card.reason_unavailable: Reason unavailable for this older draft.
+card.handoff_start_only: Approval sends this initial startup message once. After sending, continue the conversation yourself in the target project's PM or Supervisor channel. Chief of Staff will not represent that project in later turns.
+card.handoff_details: |-
+  Recipient: {project} / {role}
+  Reason for sending: {reason}
+
+  Exact message to send:
+  {handoff}
+mx.handoff_sent: '✅ The initial message was sent once to {project}''s {role}. Continue there for the conversation. Chief of Staff will not represent the target project in later turns.'
+mx.handoff_permission_lost: 'Not sent. This project no longer has Chief of Staff routing authority. The approval item is closed.'
+mx.handoff_already_sent: 'This initial prompt was already delivered. Continue in the target channel.'
+mx.handoff_no_forward: This request was handed over here; automatic forwarding is disabled. Please handle it in this project or ask the user.
 mx.handoff: '📨 Handed over from {source}:
 
   {handoff}'
+mx.product_unknown: 'Delivery of the PM result for run {run} is uncertain. Check the recipient channel and message record {message} before sending another copy.'
+mx.product_question: 'Job {job}, scheduled for {planned}, needs your decision. Your answer goes to the project PM for follow-up.'
+mx.product_goal: |-
+  Complete the outstanding work for {job}, scheduled for {planned} (run {run}).
+  Original job: {prompt}
+  Product agent's question: {question}
+  Progress and delivery status reported by the agent: {progress}
+  Original log: {log}
+  User's answer: {answer}
+  Verify the results for this occurrence. Check existing delivery evidence before taking any external action. Use the current project's permissions and approval gates.
 mx.job_recovered: ✅ Job {job} is back to normal.
 mx.job_failed: '⚠ Job {job} failed (after {attempts} attempts): {reason}
 
@@ -344,6 +367,7 @@ files.brief_heading: '{heading} research, archived with the approved requirement
 files.unapproved_heading: '{date} · {goal} (task {task}; requirements not approved, collaboration observations only)'
 files.observed_tag: Supervisor · conversation
 files.observed_heading: '{date} · noted by the Supervisor in conversation'
+files.shared_conflict: 'Shared update skipped: {file} · {section} changed. Ask CoS to revise from the current section.'
 files.shared_updated: '✅ Shared background updated: {file} · {section} (every project uses the new content from its next turn)'
 files.push_failed: '⚠ Pushing to GitHub failed (local commits are not affected; retried every hour): {error}'
 files.charter_header: '# {name} · Project charter
@@ -404,4 +428,11 @@ mx.model_change_title: "Model change: {purpose}"
 mx.model_change_done: "Model route updated: {purpose} → {profile}; configuration {version}. Applies to the next call."
 
 decision.model_change: "Change model"
+decision.handoff: "Send prepared handoff"
+decision.handoff: "Send prepared handoff"
 mx.model_setup_q: "Configure the selected provider. Credentials are stored separately; current model routes stay unchanged."
+
+mx.operation_limit: "The bounded operation turn budget is exhausted. Review the recorded results and choose the next scope before continuing."
+
+mx.operation_scope_confirm: "Confirm the updated operation scope: {targets}. This permits building and validation;\
+  \ publication still needs approval."

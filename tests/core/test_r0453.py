@@ -48,7 +48,8 @@ def named_tools(text: str) -> set[str]:
 def test_an_empty_tool_list_still_gets_the_platform_tools_and_can_initialise():
     got = set(effective_tools(READ_ONLY_TOOLS, ()))
     assert {"get_authorized_workspace", "list_recent_history", "list_iterations", "map_lookup",
-            "list_credentials", "get_credential"} <= got
+            "list_credentials"} <= got
+    assert "get_credential" not in got  # read-only roles see metadata, not secret values
 
 
 def test_template_configs_use_current_tool_names_and_no_unread_keys():

@@ -2,9 +2,11 @@
 name: assistant-triage-routing
 description: Triage and routing — decide whether a user message is a query, bounded maintenance work, formal project work, or an incident, and accordingly answer directly, continue or start a task, or hand it over.
 metadata:
-  version: "1.4.0"
+  version: "1.6.0"
   load: {roles: [pm, supervisor], purposes: [triage, consult]}
   changelog:
+    - "1.6.0 2026-11-18 Chief of Staff handoffs choose PM or Supervisor and require user approval before sending"
+    - "1.5.0 2026-11-18 Allow Chief of Staff single-hop handoff for explicit user requests; target projects retain task ownership"
     - "1.4.0 2026-11-17 Align model routing and stable-prefix method with actual runtime boundaries"
     - "1.3.0 2026-11-17 Separate catalog visibility from routing authority; project creation follows project_management, including Chief of Staff"
     - "1.2.0 2026-11-16 Added bounded maintenance and incident routing; queries stay lightweight and ongoing work keeps an explicit end state"
@@ -31,8 +33,11 @@ project should go to the right place; new ideas are discussed before a project i
    purpose, aliases or typical requests and is not among what it does not handle → hand it over. When the match is
    uncertain, name one or two candidate projects and ask the user instead of forcing a choice; never hand over what this
    project can do itself.
-   A catalog alone does not permit handoff. Without routing authority, name the owning project and give the user a
-   recommendation to pass on; never claim it was sent. Chief of Staff follows this recommendation-only path.
+   A catalog alone does not permit handoff. With routing authority, make one handoff for an explicit user request; the
+   target project keeps ownership and no automatic forwarding follows. In a Chief of Staff project, set `target_role=pm`
+   for concrete execution work and `target_role=supervisor` for consultation; Kernel shows the prepared handoff for user
+   approval before sending. Without routing authority, name the owning project and give the user a recommendation to pass
+   on; never claim it was sent.
 4. **Needs a new project** (when Kernel grants `project_management`, including Chief of Staff): no project matches and this is new work needing continuing effort → discuss it
    with the user first: purpose, who uses it, whether it is part of an existing project; when the user confirms, start it
    as a task of this project with the goal "New project: …".

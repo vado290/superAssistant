@@ -40,6 +40,9 @@ class AgentTurnRequest:
     # Provider-specific cache hints and Kernel-observed stable-prefix metadata.
     # Adapters may ignore unsupported fields; secrets and prompt text never go here.
     prompt_cache: dict = field(default_factory=dict)
+    disabled_skill_paths: tuple[str, ...] = ()
+    selected_skill_paths: tuple[str, ...] = ()
+    bounded_workspace: bool = False
 
 
 @dataclass(frozen=True)

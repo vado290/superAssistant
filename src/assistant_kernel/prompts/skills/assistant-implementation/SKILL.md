@@ -2,12 +2,13 @@
 name: assistant-implementation
 description: Build stage — take over the approved solution, implement, integrate and verify it in the granted workspace, check the actual deliverables and submit the implementation report; supports file and Git delivery.
 metadata:
-  version: "2.5.0"
+  version: "2.6.0"
   load: {roles: [pm], stages: [build]}
   io:
     reads: [solution_design, task_contract, working_notes, state_ledger, map]
     writes: [implementation_report, working_notes, map, jobs, charter, skills]
   changelog:
+    - "2.6.0 2026-11-18 Align bounded operation, evidence and final release boundaries"
     - "2.5.0 2026-10-23 Written in English, the skills' source language; the report is written in the user's language (ROUND6, 0.46.0)"
     - "2.4.0 2026-10-20 Completed build reception, delivery modes, integration self-tests, resumed turns and failure hand-over; reused the existing states and report"
     - "2.3.0 2026-10-18 The map is map.yaml; every .py of a product is registered (ROUND5 R5.2)"
@@ -105,3 +106,10 @@ When section 9 of the design has jobs or services:
   assistant-credentials) — never assume a declared configuration is injected automatically. When a required product has
   no usable delivery or runtime path, report the specific capability gap and rework — never hand-write a manifest, change
   the vault beyond your bounds or swap the deliverable on your own.
+
+## Scoped operation build
+When Kernel says execution_mode=operation, use the current task_contract and operation_authority instead of requiring
+requirements/design approvals. This authority binds the user request, brief revision and exact target list. Preserve the
+verification method and report results, not intentions. No permission, role, schedule or production changes follow from
+this mode. If a required target is missing, return to operate rather than editing outside scope. Use only the invocation
+workspace for test outputs; candidates or the task worktree hold maintained changes. Final release still needs the user.

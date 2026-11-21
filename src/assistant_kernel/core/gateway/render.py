@@ -131,6 +131,11 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
         goal = data.get("goal")
         if decision == "project_task" and goal:
             body += "\n\n" + t("card.project_task", goal=goal)
+        if decision == "handoff":
+            body += "\n\n" + t("card.handoff_start_only")
+            body += "\n\n" + t("card.handoff_details", project=data["project_id"], role=data["target_role"],
+                                 reason=data.get("reason") or data.get("reply") or t("card.reason_unavailable"),
+                                 handoff=data["handoff"])
         text, attachment = _fit(body)
     return {"text": text, "buttons": buttons, "attachment": attachment}
 

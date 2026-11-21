@@ -41,6 +41,7 @@ PLATFORM_TOOLS = DOCUMENT_TOOLS | PROJECT_ACCESS_TOOLS | {"get_authorized_worksp
                                    "list_credentials", "get_credential", "list_skill_updates",
                                    "host_capabilities", "host_submit", "host_status", "kernel_model_catalog", "kernel_model_preflight"}
 READ_ONLY_TOOLS = MVP_TOOLS - CANDIDATE_TOOLS - DOCUMENT_TOOLS - {"volcengine_generate", "volcengine_ocr", "kernel_model_call", "kernel_model_preflight"}
+OPERATION_READ_ONLY_TOOLS = READ_ONLY_TOOLS - {"host_submit", "host_status", "get_credential"}
 
 
 def effective_tools(offered: frozenset[str], configured) -> tuple[str, ...]:
@@ -75,9 +76,12 @@ def load_agent(settings, project_id: str, role: str, *, stage: str | None = None
     vault = loader.runtime.ensure(project_id).vault_root
     capabilities = skill_rules.project_config(vault)["capabilities"]
     if project_kind == "chief_of_staff":
-        capabilities = capabilities & {"project_management"}
+        # Identity grants the CoS its platform-bounded coordination and shared-background proposal methods.
+        # It still has no target-project write, runtime or directory capability.
+        capabilities = (capabilities - {"kernel_maintenance"}) | {"routing", "project_management", "shared_context"}
     selection = skill_rules.select(vault, settings.data_root, role=role, stage=stage, purpose=purpose,
                                    capabilities=capabilities, task_kind=task_kind, project_kind=project_kind)
+    # Explicit index and native discovery share the same selected collection.
     skills_text = selection.render(vault, native=native)
     if native:
         skills_text = "\n\n".join(part for part in (path_note(vault, config.agent_id), skills_text) if part)
@@ -86,7 +90,10 @@ def load_agent(settings, project_id: str, role: str, *, stage: str | None = None
                                project_id=project_id, stage=stage, purpose=purpose)
     return AgentConfig(**{**config.__dict__, "skills_text": skills_text,
                           "skill_labels": tuple(selection.labels),
-                          "config_sha256": skill_rules.digest(files + selection.files)})
+                          "config_sha256": skill_rules.digest(files + selection.files),
+                          "selected_skill_paths": tuple(str(p) for p in selection.files if p.name == "SKILL.md"),
+                          "disabled_skill_paths": tuple(str(s.path) for s in skill_rules.project_skills(vault)
+                                                        if s.path not in selection.files)})
 
 
 def capabilities(settings, project_id: str) -> frozenset[str]:
@@ -190,17 +197,20 @@ async def project_catalog_for_run(kernel, settings, run: dict[str, Any]) -> str:
         return await asyncio.to_thread(project_catalog, settings, await kernel.routing_projects(run["project_id"]))
     if not settings.project_access_enabled:
         return "(Project Access is disabled; no cross-project content was read. Portfolio coverage is unknown.)"
+    public_catalog = await asyncio.to_thread(
+        project_catalog, settings, await kernel.routing_projects(run["project_id"], include_kernel=True))
     from assistant_kernel.core.project_access import ProjectAccessService
     page = await ProjectAccessService(settings).portfolio_snapshot(
         run["project_id"], run_id=run["run_id"], claim_token=run["claim_token"])
-    return ("Authorized portfolio page (continue with read_portfolio_snapshot; missing coverage is unknown):\n"
+    return ("Public routing directory (Kernel is the maintenance target):\n" + public_catalog +
+            "\n\nAuthorized portfolio page (continue with read_portfolio_snapshot; missing coverage is unknown):\n"
             + json.dumps(page, ensure_ascii=False))
 
 
 DOCUMENT_TITLES = {"task_contract": "Requirements document", "solution_design": "Design document",
                    "implementation_report": "Implementation report", "review_report": "Review report",
                    "improvement_proposal": "Improvement proposal", "working_notes": "PM working notes",
-                   "domain_brief": "Industry brief (this task's research)"}
+                   "domain_brief": "Industry brief (this task's research)", "operation_report": "Operation result"}
 
 
 def document_sections(settings, task: dict[str, Any]) -> list[tuple[str, str, str]]:
@@ -278,7 +288,7 @@ async def call_model(ctx, run: dict[str, Any], config: AgentConfig, prompt: str,
                      task_id: str | None, stage: str | None, session_id: str | None,
                      tools: frozenset[str], sandbox: str, candidates: bool = False,
                       subagents: int = 0, cwd: Path | None = None, images: tuple[dict, ...] = (),
-                      stable_prefix: str | None = None) -> AgentTurnResult:
+                      stable_prefix: str | None = None, bounded_workspace: bool = False) -> AgentTurnResult:
     """One Codex invocation with the project's model settings and the scoped Kernel tools."""
     settings, harness = ctx.services["settings"], ctx.services["harness"]
     project_id = run["project_id"]
@@ -299,7 +309,7 @@ async def call_model(ctx, run: dict[str, Any], config: AgentConfig, prompt: str,
         image_paths = await asyncio.to_thread(validate_refs, settings, project_id, images)
     invocation_id = f"{run['run_id']}-a{run['attempt']}-{uuid.uuid4().hex[:8]}"
     if settings.project_access_enabled:
-        tools = tools | PROJECT_ACCESS_TOOLS
+        tools = tools | (PROJECT_ACCESS_TOOLS - {"request_project_access"} if bounded_workspace else PROJECT_ACCESS_TOOLS)
     if stage != "build":
         tools = tools - {"kernel_model_preflight"}
     allowed = effective_tools(tools, config.allowed_tools)
@@ -357,7 +367,8 @@ async def call_model(ctx, run: dict[str, Any], config: AgentConfig, prompt: str,
             model_auto_compact_token_limit=compact, sandbox=sandbox, timeout_seconds=config.timeout_seconds,
             invocation_id=invocation_id, cancel_event=ctx.cancel, scoped_tools=allowed, scope_context=scope_context,
             multi_agent_enabled=subagents > 0, max_concurrent_subagents=subagents, image_paths=image_paths,
-            prompt_cache=cache_meta))
+            prompt_cache=cache_meta, disabled_skill_paths=getattr(config, "disabled_skill_paths", ()),
+            selected_skill_paths=getattr(config, "selected_skill_paths", ()), bounded_workspace=bounded_workspace))
         from dataclasses import replace
         from assistant_kernel.core import models
         return replace(result, metadata={**result.metadata, "actual_route": {

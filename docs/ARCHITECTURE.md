@@ -26,7 +26,8 @@ The Kernel runs every project of the personal super assistant. A project has a v
    `agents/<agent>/.agents/skills/` (one copy per agent that uses a skill); no `.agents/skills` above an agent's
    folder and no `AGENTS.md` in a project (`skills.layout_problems`, checked at validation). A model call runs in
    the agent's folder, so Codex lists exactly that agent's skills; Kernel injects only the core skills of the
-   current stage in full and switches off the skills Codex ships with. Code-delivery build / review run in the
+   current stage in full. Native discovery disables unselected project skills and bundled home skills; an explicit
+   on-demand index uses the same selected set. Code-delivery build / review run in the
    task worktree and get Kernel's on-demand skill list instead.
 9. **A task waiting 7 days for the user ends on its own** (`Kernel.expire_idle_tasks`), so it never blocks the
    project's next task.
@@ -37,8 +38,9 @@ the next step) → card item (user confirms) → `pm` (one PM turn of the curren
 Stages: requirements → design → build → review → release (full track) or requirements → build → release (quick
 track). Build output is a candidate bundle (file delivery) or a commit in the task's worktree (code delivery);
 `validating` runs Kernel validation; release needs the user's approval; `publishing` applies it.
-A project-creation task (`bootstrap`) only drafts its charter; approval creates the project. A weekly
-`evolution` task reviews the project and proposes follow-up tasks.
+A project-creation task (`bootstrap`) only drafts its charter; approval creates the project. An on-demand
+`evolution` task reviews the project and proposes follow-up tasks. Weekly scheduling requires explicit
+`weekly_evolution: true`; existing explicit opt-ins remain valid.
 
 ## Chief of Staff
 A Chief of Staff is an independent project with `core.projects.kind=chief_of_staff`, not a third agent role.
@@ -49,15 +51,14 @@ CoS is excluded from the ordinary weekly scheduler; `/evolve` queues its bounded
 projects are not scheduled. There is no operation task kind or permanent active task. Identity grants no cross-project
 read/write access. Portfolio content uses Project Access; without a policy its business-content coverage is unknown.
 The ordinary routing directory exposes public registration only (name, purpose and charter routing section), independently
-of Project Access. CoS uses authorized portfolio views, not legacy handoffs. read_portfolio_snapshot provides bounded current
+of Project Access. CoS may prepare one handoff for an explicit user request; the user approves before it is sent. A PM target enters the target project's normal PM triage, while a Supervisor target receives a consultation; target projects retain task ownership and no forwarding follows. read_portfolio_snapshot provides bounded current
 catalog/summary pages, policy revision, observation time, omissions and continuation. Every page rechecks lease, expiry,
 active/ready status and policy; a changed revision invalidates the cursor. Background archives are not exported in P1.
 Kernel maintenance separately receives platform counts without goals, messages, errors or private background. Legacy raw
 digest and shared-candidate scans are disabled; authorizations must be configured explicitly, never inferred from
 share_with_kernel. CoS uses the public operation/evolution templates for its own outputs, and observes targets without
 operating them. Template rollout compares Kernel version plus shipped template fingerprint, preserving customized copies.
-Shared background ownership is unchanged pending P3. The first live CoS uses CHIEF_OF_STAFF_CHARTER.md through normal
-bootstrap. The platform project is kind kernel, never a portfolio business target. See CHIEF_OF_STAFF_PLAN.md.
+Shared background has one Kernel-owned source and is injected read-only wherever load rules apply. CoS maintains organization/user facts, technical environment and conventions by proposing section updates through the normal approval card; Kernel remains the sole writer. No private-background migration or automatic health archive is enabled. The first live CoS uses CHIEF_OF_STAFF_CHARTER.md through normal bootstrap. The platform project is kind kernel, never a portfolio business target. See CHIEF_OF_STAFF_PLAN.md.
 
 ## Modules (`src/assistant_kernel/core/`)
 | Module | Role |
@@ -228,3 +229,56 @@ Operation switches require the same existing capability evidence; unverified tar
 Setup reuses existing credentials, and a different account/endpoint uses a new provider instance. Explicit routing
 endpoints precede stored regional endpoints, which precede catalog defaults. Product chat supplies stable system rules
 to protocol-aware cache policies; dynamic input is excluded from cache keys. Provider-reported usage determines hits.
+
+
+## Bounded PM operation delivery (implementation, not production activation)
+
+Operation is `kind=delivery`, `execution_mode=operation`, `track=quick`, with a recorded originating user message.
+Migration 0016 gives all existing tasks `standard`; it does not enable projects. The database project setting
+`operation_execution: true` opts in; explicit `daily_operations: false` still disables the new entry path.
+Database-owned project identity, Project Access and configured tool restrictions remain authoritative.
+
+- Idle PM triage answers small questions directly or creates bounded operation work. Busy or waiting triage separates
+  conversation, supplements and independent work; independent operation tasks queue behind the single active cursor.
+- Analysis starts at `operate`, with a fresh invocation-specific workspace, disabled network, no subagents and no
+  credential-value, host-submit or model-call tools. Analysis outputs from prior attempts are marked as incomplete
+  evidence until checked. The report includes artifact paths/hashes; the task and existing change stream retain references.
+  Report completion does not replace the project's released operational baseline.
+- Maintained-file changes use a short `task_contract` with an exact `operation_scope`: effect, file targets and verification.
+  Kernel binds execution authority to the user message and brief revision. Authorized steps can advance automatically;
+  expanding previously recorded targets requires a card bound to the new brief. Identity/config, migrations, schedules,
+  deployment and external-root changes require the standard flow. Semantic changes still require PM/Supervisor judgment:
+  a path allowlist alone cannot establish that arbitrary code is a small change.
+- Build reuses candidates or a task worktree. Entering a new build drops previous implementation/validation evidence.
+  Validation binds the candidate and operation authority; release always requires the final user decision. Scope checks
+  use the actual bound Git commit or a hash-matching resealed candidate manifest. Source publication does not deploy Kernel.
+- Eight automatic PM turns are allowed per budget. Completed reports and validation-ready work can finish at the boundary;
+  further work requires a continuation card. User continuation opens another bounded budget without erasing turn history.
+- Legacy evolution remains read-only/proposal-only. Standard full/quick tasks retain their existing approval rules.
+
+Skills share one role/stage/purpose selection for injected text and the native disable list. References and scripts enter
+the session fingerprint; changed effective skills/config start a new session. Analysis always starts fresh because its writable
+root changes per invocation. Selection and discoverability are recorded; native body reads and business effectiveness are
+not inferred. Tool configuration narrows the offered set and skills never grant tools. The real CLI probe verified a disabled
+project skill and rejected a sibling-directory write; this is narrower evidence than a complete security audit.
+
+Public operation, continuity, implementation, supervision and capability-maintenance methods support daily work.
+Kernel maintenance remains capability-gated; CoS methods remain database-kind-gated and cannot operate target projects.
+Project skill creation uses the same scoped build/validation/final-release path, with representative, non-trigger and invalid
+input cases. Template installation now records support-file fingerprints; unchanged copies can adopt updated support files,
+customized copies stay intact, and previously deleted skills stay deleted. Legacy support baselines are handled conservatively.
+
+Deployment and real Kernel/CoS PM pilot conversations are separate acceptance evidence. No production setting or template
+copy is changed merely by editing this source. See sections 17–19 of the PM operation plan for the dated evidence and handoff.
+
+Verification handoff (2026-11-18): final source collection has 661 cases; results reconciled across initial batches and corrective
+runs are 659 passed and two existing skips, with no unresolved failure/setup error. This is not a single uninterrupted green
+suite. The last compatibility run passed 85 cases; the final rebuilt wheel passed 38 targeted operation/harness cases, not the
+entire packaged suite. Normal fixture discovery worked in the isolated environment; this does not establish the root cause
+of the historical fixture issue on a different invocation. The working source/tests and pyproject match the tested release
+snapshot after line-ending normalization, excluding two generated egg-info metadata differences.
+
+The candidate still identifies as 0.46.5 with schema core6.0016 and is not the deployed 0.46.5/core6.0015 artifact. Before
+production publishing, assign an unambiguous release identity and run the normal full packaged release gate on that exact
+candidate. Live pilots, explicit project opt-in, migration/deployment checks and post-deployment loading remain pending.
+The current handoff does not assert all O01–O18 business acceptance criteria have passed.

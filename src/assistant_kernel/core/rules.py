@@ -61,8 +61,8 @@ def project_spec(spec: Any) -> dict[str, Any]:
     if delivery not in DELIVERIES or share not in SHARE_LEVELS:
         raise ValueError(f"delivery must be one of {DELIVERIES} and share_with_kernel one of {SHARE_LEVELS}")
     if project_kind == "chief_of_staff":
-        if set(capabilities) - {"project_management"}:
-            raise ValueError("chief_of_staff only supports the optional project_management capability")
+        if set(capabilities) - {"routing", "project_management", "shared_context"}:
+            raise ValueError("chief_of_staff supports routing, project_management and shared_context only")
         if delivery != "vault-files" or spec.get("directories"):
             raise ValueError("chief_of_staff uses vault-files without outside directory grants")
     if delivery == "git-repo":   # loads the code-delivery skill
@@ -130,6 +130,9 @@ DOCUMENT_FOR_APPROVAL = {"requirements": "task_contract", "design": "solution_de
 def stage_moves(task: dict[str, Any]) -> set[str]:
     if task.get("kind") == "bootstrap":   # a project-creation task only drafts its charter; approval creates the project
         return {"requirements"} if task["stage"] == "requirements" else set()
+    if task.get("execution_mode") == "operation":
+        return {"operate": {"operate", "build", "requirements"}, "build": {"build", "operate", "release"},
+                "release": {"release", "build"}}.get(task["stage"], set())
     return (QUICK_MOVES if task.get("track") == "quick" else STAGE_MOVES).get(task["stage"], set())
 
 
@@ -158,6 +161,10 @@ def validated_bundle(task: dict[str, Any]) -> str | None:
     """The candidate bundle sha that passed Kernel validation and is still the current implementation."""
     validation = task["documents"].get("validation") or {}
     implementation = task["documents"].get("implementation_report") or {}
+    if task.get("execution_mode") == "operation":
+        from assistant_kernel.core.operations import authorized
+        if not authorized(task) or validation.get("operation_authority") != task["documents"].get("operation_authority"):
+            return None
     if validation.get("passed") and validation.get("bundle_sha") == implementation.get("bundle_sha"):
         return validation["bundle_sha"]
     return None
@@ -211,6 +218,10 @@ def move_error(task: dict[str, Any], target: str, *, approving: tuple[str, ...] 
     stage = task["stage"]
     if target not in stage_moves(task):
         return f"stage move {stage} → {target} is not allowed"
+    if task.get("execution_mode") == "operation" and target in ("build", "release"):
+        from assistant_kernel.core.operations import authorized
+        if not authorized(task):
+            return "operation execution authority is missing or outdated"
     kind = APPROVAL_FOR_MOVE.get((stage, target))
     if kind:
         if not doc_sha(task, DOCUMENT_FOR_APPROVAL[kind]):

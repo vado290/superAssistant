@@ -3,6 +3,8 @@
 > Project ID: `{project_id}` · created {created_at}. The PM and the Supervisor read this charter every turn; sections 1, 5 and 7 are also used for routing by kernel.
 > Sections change through tasks (the reason is recorded in the project's change stream). The background archive is in `knowledge/background.md`; Kernel appends to it when a requirements document is approved.
 
+{charter_guidance}
+
 ## 1 Purpose
 {purpose}
 

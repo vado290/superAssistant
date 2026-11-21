@@ -13,8 +13,14 @@ choose one decision:
 ## Output (required)
 One JSON object only — no code fences and no other text; reply, goal and reason in the user's language:
 
-{"decision": "chat | start_task", "reply": "what you say to the user", "goal": "the task's goal (required for start_task)", "reason": "why"}
+{"decision": "chat | start_task | consult", "reply": "what you say to the user", "goal": "the task's goal (required for start_task)", "reason": "why"}
 
 Unused fields may be left out.
 
 For a request to change the model of an existing product capability, return decision="consult" with a short reply. Kernel forwards it to a separate Supervisor consultation without changing the active task. Adding product behavior still follows the task flow.
+
+## Opt-in daily operation
+Only when the Kernel context says operation_execution is enabled, classify bounded investigation, analysis/report
+work and small maintained-file changes with execution_mode="operation" on start_task when existing acceptance, authority and impact are clear.
+Do not use this mode for project creation, migrations, permission changes, deployment or major architecture changes.
+Simple questions stay chat. For changed policy or new acceptance criteria start a standard delivery task.

@@ -2,9 +2,10 @@
 name: assistant-task-continuity
 description: The fixed sections and numbering rules of every artifact (charter, requirements, industry brief, design, implementation report, review report, improvement proposal); the PM writes and the Supervisor reads artifacts by them.
 metadata:
-  version: "2.18.0"
+  version: "2.19.0"
   load: {roles: [pm, supervisor]}
   changelog:
+    - "2.19.0 2026-11-18 Align bounded operation, evidence and final release boundaries"
     - "2.18.0 2026-11-17 Align model routing and stable-prefix method with actual runtime boundaries"
     - "2.17.0 2026-11-16 Design section 3 and the quick track's brief solution carry the Model plan when a step calls a model; section 9 names each agent job's profile (assistant-model-routing)"
     - "2.16.0 2026-11-16 Clarified bounded operational work, optional reviews and the distinction between maintenance recovery and review scheduling"
@@ -305,3 +306,11 @@ In full design and the quick brief solution, use assistant-model-routing for mod
 must reach the actual agent/script call. Preserve purpose bindings through release and cite the effective route receipt.
 Keep stable prompt rules ahead of task data and preserve incremental sessions. Do not claim callable or verified from a
 saved key alone, or treat unknown token usage as zero.
+
+## Operation artifacts and skill continuity
+operation_report records: goal; sources and observation time; definitions/assumptions; actions; results; verification;
+artifact references; limits and continuation. Working notes reference raw inputs, intermediate tables, analysis scripts
+and final reports separately. Results must stay readable after the task ends; do not put required inputs in disposable caches.
+A fresh session may follow a role, selected-skill/support-file or tool change. Resume from current documents and ledger,
+not from old instructions. Record the skill path/version actually read when observable; selection alone is not usage.
+Small changes use task_contract plus operation_scope and implementation_report; no duplicate full design document.

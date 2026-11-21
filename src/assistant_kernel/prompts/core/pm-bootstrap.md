@@ -34,7 +34,7 @@ project_id: sales-report        # 3–40 lowercase letters, digits or hyphens, s
 display_name: Sales report
 purpose: one sentence on what the project is for
 project_kind: business         # business (default) or chief_of_staff; kernel is reserved
-capabilities: []                # optional: routing, project_management, shared_context; ordinary projects leave it empty
+capabilities: []                # optional: routing, project_management, shared_context; CoS may use these bounded capabilities
 delivery: vault-files           # code projects use git-repo (Kernel creates a git repository in the project folder; builds happen on their own branch and are fast-forwarded after approval)
 share_with_kernel: improvements # metrics / improvements / full: what operating information kernel may summarise from this project
 project_access:                  # optional project-level cross-project reads; read-only only, self is the default
@@ -55,7 +55,7 @@ supervisor_role: |
 - For a user-requested Chief of Staff project, choose project_kind: chief_of_staff. Its PM collects evidence and
   prepares advice; its Supervisor challenges assumptions and checks alignment with the user's stated goals. P0 allows
   vault-files, no outside directory grants, and at most project_management as an optional capability. It has no special
-  cross-project permission: use an explicitly approved project_access policy only. Do not enable routing/shared_context
+  cross-project permission: use an explicitly approved project_access policy only. Routing and shared_context are bounded platform capabilities, not project-content access
   or kernel_maintenance. Bootstrap creates its own Discord category and #pm / #supervisor entry points as usual.
 - After every save Kernel checks the creation parameters and shows the result at the end of the document
   ("Kernel check: …"); fix what it reports.

@@ -18,10 +18,11 @@ from assistant_kernel.harness.process_control import run_managed_process
 from assistant_kernel.harness.mcp_cleanup import cleanup_mcp_processes
 
 
-def bundled_skills_off(codex_home: Path) -> list[str]:
+def bundled_skills_off(codex_home: Path, disabled: tuple[str, ...] = (), selected: tuple[str, ...] = ()) -> list[str]:
     """Switch off the skills Codex ships in its home (`skills/.system`), read afresh on every run because a Codex
     upgrade may add or remove some (ROUND5 D3); the agent then sees only its own folder's skills."""
-    system = sorted((codex_home / "skills" / ".system").glob("*/SKILL.md"))
+    system = sorted(set((codex_home / "skills").glob("**/SKILL.md")) | {Path(p) for p in disabled})
+    system = [p for p in system if str(p) not in selected]
     if not system:
         return []
     entries = ",".join(f"{{path={json.dumps(str(path))},enabled=false}}" for path in system)
@@ -108,7 +109,7 @@ class CodexCliHarness:
             if request.permission_profile:
                 raise ValueError('shared Project agreement cannot use a per-Run directory permission profile')
             runtime_overrides.extend(['-c','approval_policy="never"'])
-        runtime_overrides.extend(bundled_skills_off(codex_home))
+        runtime_overrides.extend(bundled_skills_off(codex_home, request.disabled_skill_paths, request.selected_skill_paths))
         # The model's shell never sees database or scope variables, whatever the sandbox.
         runtime_overrides.extend(['-c','shell_environment_policy.inherit="core"'])
         for name in ['POSTGRES_*','ASSISTANT_*','KERNEL_SCOPE_*','RAG_ENV_FILE']:
@@ -124,7 +125,10 @@ class CodexCliHarness:
             profile_overrides = ["-p", request.permission_profile]
         elif request.sandbox == "workspace-write":
             runtime_overrides.extend([
-                "-c", "sandbox_workspace_write.network_access=true",
+                "-c", f"sandbox_workspace_write.network_access={'false' if request.bounded_workspace else 'true'}",
+                *(["-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                   "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-c", 'approval_policy="never"']
+                  if request.bounded_workspace else []),
             ])
             if request.writable_roots:
                 # `codex exec resume` does not expose `--add-dir`.  Keep the
@@ -232,6 +236,9 @@ class CodexCliHarness:
                     "scoped_tools": list(request.scoped_tools),
                     "writable_roots": [str(item) for item in request.writable_roots],
                     "prompt_cache": request.prompt_cache,
+                    "skill_discovery": {"selected": list(request.selected_skill_paths), "disabled": list(request.disabled_skill_paths),
+                                        "body_reads": "not_observed", "usage": "not_inferred_from_selection"},
+                    "bounded_workspace": request.bounded_workspace,
                     **({"images": [{"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                                    for path in request.image_paths]} if request.image_paths else {}),
                 },

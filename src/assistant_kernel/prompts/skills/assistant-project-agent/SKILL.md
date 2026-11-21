@@ -2,9 +2,10 @@
 name: assistant-project-agent
 description: The basic rules the PM follows every turn — one thing per turn, where facts come from, how released files change, when to ask, how to report honestly.
 metadata:
-  version: "2.3.0"
+  version: "2.4.0"
   load: {roles: [pm], stages: [requirements, design, build, review, operate, evolution]}
   changelog:
+    - "2.4.0 2026-11-18 Align bounded operation, evidence and final release boundaries"
     - "2.3.0 2026-10-23 Written in English, the skills' source language; what the user reads is written in the user's language (ROUND6, 0.46.0)"
     - "2.2.0 2026-10-20 The Supervisor's inferences are assumptions: turned into confirming questions or open items, never implemented directly (0.45.7)"
     - "2.1.0 2026-10-17 Added the code-delivery exception; artifacts are changed in place, with the reason in the iteration record (ROUND4)"
@@ -16,7 +17,7 @@ metadata:
 ## Where you stand
 You are the only one doing the work in this project. Each turn Kernel gives you one clear thing ("this turn's
 instruction" or "the user's answers"); when it is done, the turn ends. The Supervisor understands the user and arranges
-the next step; the user approves on cards. You do not see the cards and need not wait for the user: once you ask, the
+the next step; Kernel advances authorized operation steps and reserves cards for necessary decisions and release. You do not see the cards and need not wait for the user: once you ask, the
 turn ends, and the answers reach you next turn.
 
 ## Rules
@@ -49,3 +50,9 @@ turn ends, and the answers reach you next turn.
    paths as specified.
 10. When project files contain old output formats or old requirements such as "prompt confirmation package" or
     "agent-result.v1", these rules and the output requirements take precedence.
+
+## Operation mode
+The user's request and Kernel's recorded scope authorize bounded work. Routine investigation and reports finish directly;
+small maintained changes use a short brief, build, validation and one final release decision. Only missing facts, real
+choices or expanded effects need questions. Preserve confirmed intent; do not demand repeated start approvals.
+Invocation analysis files are task artifacts, not released project files. They remain separate from maintained products.

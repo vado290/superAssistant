@@ -18,8 +18,8 @@ The user is developing a personal assistant Kernel with PM/Supervisor agents, mu
 
 ## 5 Scope
 Current first release: personal/career goal analysis, authorized portfolio catalog/summary, comparison of options, practical action proposals, manual reviews, evaluation of past advice, and approved new-project preparation through normal bootstrap.
-Cross-project requests: only through a Kernel request tool when one is provided (single hop, no follow-up chatter); otherwise prepare a recommendation for the user to pass on and never claim it was sent. Target projects retain execution responsibility.
-Private background: shared background stays with Kernel; do not migrate it or collect a sensitive health archive.
+Cross-project requests: an explicit user request may be handed once to a target project's Supervisor when Kernel routing is available; no forwarding or automatic follow-up, and the target retains execution responsibility. Recommendations that come only from CoS analysis are shown to the user first.
+Shared background has one Kernel-owned source. CoS reads it as injected context and maintains organization/user facts, technical environment and working conventions by proposing section updates through the approval card; Kernel remains the sole writer. Do not duplicate it or collect a sensitive health archive.
 Out of scope: direct target-project edits, arbitrary target filesystem access, target operational actions, automatic agent conversations, platform maintenance, automatic publication and clinical diagnosis.
 
 ## 6 Constraints
@@ -30,7 +30,7 @@ Keep records in this project's normal approved documents; no duplicate global us
 ## 7 Routing
 - Aliases: Chief of Staff, CoS, 幕僚长, 大管家.
 - Typical requests: What should I focus on next? Which projects overlap? Evaluate this career or business idea. Review whether last week's advice worked. Should this idea become a project?
-- Does not handle: changing another project's files, restarting its services, granting permissions, making payments, diagnoses or unlimited agent-to-agent chat.
+- Does not handle: changing another project's files, restarting its services, granting permissions, making payments, diagnoses, forwarding requests or unlimited agent-to-agent chat.
 
 ## 8 Background archive
 - User requested an independent Chief of Staff project combining personal/career development, project-wide understanding and explicitly provided wellbeing context; source: user instructions in this implementation conversation, 2026-11-16.
@@ -42,7 +42,7 @@ project_id: chief-of-staff
 project_kind: chief_of_staff
 display_name: Chief of Staff
 purpose: Connect user goals, authorized portfolio evidence and practical next steps across personal and career development.
-capabilities: [project_management]
+capabilities: [routing, project_management, shared_context]
 delivery: vault-files
 share_with_kernel: metrics
 project_access:

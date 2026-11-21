@@ -2,7 +2,7 @@
 name: assistant-model-routing
 description: Plan which model capability and profile each step of a product uses, ask for model setup only in design (or the quick track's brief solution) and handle model change requests in operation — never handle vendor keys.
 metadata:
-  version: "1.1.1"
+  version: "1.2.0"
   load: {roles: [pm, supervisor], stages: [requirements, design, build, review, operate, evolution], purposes: [triage, consult, evaluate, observe], on_demand: true}
   changelog:
     - "1.1.1 2026-11-17 Pass stable product chat system prompts through protocol-aware cache policies"
@@ -65,6 +65,7 @@ key, and never call a vendor API directly from a shell or script.
   needed. One question per vendor, in the same round as the other questions of this stage:
   `{"id": "q3", "text": "<why the product needs it, in the user's language>", "model_setup": {"capability": "asr",
   "purpose": "daily-brief.transcribe", "recommended_vendor": "dashscope"}}`.
+- Give the official regional key setup instructions. For Bailian use https://help.aliyun.com/zh/model-studio/get-api-key and match the workspace and region to the selected endpoint. Reuse configured instances. A provider setup question must never carry the project credential marker.
 - Such a question goes straight to the user. Kernel shows its own input (key entry, validation against the vendor) and
   stores the key where no model can read it through tools. You receive only "configured", "rejected", "skipped" or
   "deferred until release".
@@ -109,7 +110,7 @@ model, endpoint or capability was successfully called.
 Supervisor must not call `kernel_model_call`; product execution uses this purpose-bound tool or the trusted runtime's
 `model_gateway.call(settings, project_id, purpose, capability, inputs)`. Products use released purpose bindings.
 Agent tasks continue through the Codex harness; ordinary chat/vision/audio/retrieval adapters do not need a CLI per vendor.
-Check availability for the selected profile, not just the capability catalog. TTS is not connected in this increment.
+Check availability for the selected profile, not just the capability catalog. For Bailian qwen3-tts-flash pass inputs.text, optional voice (default Cherry) and language_type. Use result.audio.path in the project for the verified WAV output.
 An unavailable required adapter must be a named build deliverable (`implementation_required: true`) or a design blocker.
 Release checks configuration, adapter availability and a successful gateway receipt matching the non-Agent model,
 endpoint and credential revision. The gate itself makes no API call. Attach quality evidence to the review separately;

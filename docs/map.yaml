@@ -1,5 +1,20 @@
 schema_version: project-map.v1
 entries:
+- path: tests/core/test_operations.py
+  kind: test
+  purpose: Daily operation report, scoped build, release and waiting-message scenarios
+- path: src/assistant_kernel/prompts/core/pm-operation.md
+  kind: other
+  purpose: Operation document and output contract
+- path: src/assistant_kernel/prompts/skills/assistant-operation/references/health-check.md
+  kind: other
+  purpose: On-demand health evidence checklist
+- path: src/assistant_kernel/core/operations.py
+  kind: module
+  purpose: Bounded operation authority, exact target checks and artifact evidence
+- path: src/assistant_kernel/core/sql/0016_operation_mode.sql
+  kind: migration
+  purpose: Add opt-in delivery operation mode while preserving existing tasks
 - path: src/assistant_kernel/core/sql/0014_chief_of_staff.sql
   kind: migration
   purpose: Add the database-owned Chief of Staff project kind and immutable review profiles

@@ -56,7 +56,9 @@ def render_state(task: dict[str, Any], ledger: dict[str, Any], stage_names: dict
         stage = stage_names.get(given.get("stage"), given.get("stage"))
         head = f"- Turn {number} ({stage}, {local_time(turn['created_at'])})"
         if number <= early:
-            lines.append(f"{head}: {_cut(result.get('summary'), 150)}")
+            auto = (f"Kernel automatic continuation: {_cut(given.get('instruction'), 150)} → "
+                    if given.get('kind') == 'operation' else '')
+            lines.append(f"{head}: {auto}{_cut(result.get('summary'), 150)}")
             continue
         lines.append(head)
         if given.get("kind") == "instruction":
@@ -64,6 +66,8 @@ def render_state(task: dict[str, Any], ledger: dict[str, Any], stage_names: dict
             for guess in given.get("inferred_intent") or []:
                 lines.append(f"  - Supervisor's inference (assumption): {_cut(guess.get('text'), 300)}"
                              + (f" (basis: {_cut(guess.get('basis'), 150)})" if guess.get("basis") else ""))
+        elif given.get("kind") == "operation":
+            lines.append(f"  - Kernel automatic continuation: {_cut(given.get('instruction'), 1200)}")
         elif given.get("kind") == "answers" and cards:
             lines.append("  - Based on the user's answers to card questions (questions and answers under \"Card questions\")")
         elif given.get("kind") == "answers":   # a task from before card records: the answers as the turn got them

@@ -6,10 +6,11 @@ import asyncio
 from typing import Any
 
 from assistant_kernel.core.executors.common import (
-    PROFILE_HEADING, READ_ONLY_TOOLS, USER_PROFILE, call_for_json, capabilities, charter, knowledge_text, load_agent,
+    PROFILE_HEADING, OPERATION_READ_ONLY_TOOLS, READ_ONLY_TOOLS, USER_PROFILE, call_for_json, capabilities, charter, knowledge_text, load_agent,
     project_catalog_for_run, prompt_text,
 )
 from assistant_kernel.core.executors.supervisor import CATALOG_HEADING, render_messages
+from assistant_kernel.core.i18n import t
 from assistant_kernel.core.images import select_images
 
 
@@ -19,7 +20,8 @@ async def execute_triage(run: dict[str, Any], ctx) -> dict[str, Any]:
     caps = await asyncio.to_thread(capabilities, settings, project_id)
     project_kind = await kernel.project_kind(project_id)
     if project_kind == "chief_of_staff":
-        caps = caps & {"project_management"}  # Chief of Staff has no routing/shared-context authority
+        # CoS identity grants bounded business routing and shared-background proposals; Kernel still enforces writes.
+        caps = caps | {"routing", "project_management", "shared_context"}
     config = await asyncio.to_thread(load_agent, settings, project_id, "pm", purpose="triage",
                                      project_kind=project_kind)
     message = await kernel.get_message(run["input"]["message_id"])
@@ -48,6 +50,10 @@ async def execute_triage(run: dict[str, Any], ctx) -> dict[str, Any]:
     if caps & {"routing", "project_management"} or await kernel.project_kind(project_id) == "chief_of_staff":
         catalog = await project_catalog_for_run(kernel, settings, run)
         sections.append(CATALOG_HEADING + catalog)
+    from assistant_kernel.core import machine
+    async with kernel.db.tx() as c:
+        enabled = await machine.operation_enabled(c, project_id)
+    sections.append(f"## Kernel operation_execution: {'enabled' if enabled else 'disabled'}")
     sections.append("## Recent conversation\n\n" + render_messages(await kernel.recent_messages(project_id)))
     if task:   # daily operations: the project is busy with this task (machine.user_input)
         sections.append(f"## The task the project is working on\n\n- Goal: {task['goal']}\n"
@@ -64,7 +70,7 @@ async def execute_triage(run: dict[str, Any], ctx) -> dict[str, Any]:
     images, image_note, _ = select_images(await kernel.image_inputs(run))
     parsed, model_result = await call_for_json(
         ctx, run, config, "\n\n".join(sections) + image_note, task_id=None, stage=None, session_id=None,
-        tools=READ_ONLY_TOOLS, sandbox="read-only", images=images,
+        tools=OPERATION_READ_ONLY_TOOLS if enabled else READ_ONLY_TOOLS, sandbox="read-only", images=images,
         stable_prefix="\n\n".join(stable_sections))
     if parsed is None:
         return {"decision": "invalid_output", "raw": model_result.final_text[:2000],

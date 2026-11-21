@@ -35,9 +35,53 @@ def _validation_policy(settings, project_id: str) -> dict[str, Any]:
     return dict((data or {}).get("validation_policy") or {"required_scopes": ["structure"]})
 
 
+def operation_changes(settings, project_id, task_id, code=None, bundle_sha=None):
+    if bundle_sha and bundle_sha.startswith(NO_FILES):
+        return []
+    if code:
+        workspace = gitdelivery.worktree_path(code, task_id)
+        sha = bundle_sha.removeprefix(gitdelivery.PREFIX) if bundle_sha else "HEAD"
+        return gitdelivery.git("-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", code["main"], sha, cwd=workspace).splitlines()
+    if bundle_sha:
+        bundle, problem = _reseal(settings, project_id, task_id, bundle_sha)
+        if problem:
+            raise ValueError(problem)
+        items = bundle["files"]
+    else:
+        vault = ProjectRuntimeManager(settings.data_root).ensure(project_id).vault_root
+        listing = vault / "runs" / task_id / "candidate" / "manifest.json"
+        items = json.loads(listing.read_text("utf-8"))["files"] if listing.is_file() else []
+    prefix = "workspace://project/"
+    paths = []
+    for item in items:
+        if item.get("operation") == "update" and item.get("original_sha256") == item.get("candidate_sha256"):
+            raise ValueError("unchanged file in operation candidate; remove it or report the verified existing state")
+        uri = item["target_uri"]
+        if not uri.startswith(prefix):
+            raise PermissionError("operation cannot change external roots")
+        paths.append(uri[len(prefix):])
+    return paths
+
+
+async def operation_error(ctx, project_id, task_id, bundle_sha):
+    from assistant_kernel.core import operations
+    task = await ctx.kernel.get_task(task_id)
+    if not task or not operations.active(task):
+        return None
+    try:
+        operations.check_targets(task, operation_changes(ctx.services["settings"], project_id, task_id,
+                                                       gitdelivery.config(ctx.services["settings"], project_id), bundle_sha))
+    except (ValueError, PermissionError, gitdelivery.GitError) as exc:
+        return str(exc)
+    return None
+
+
 async def execute_validation(run: dict[str, Any], ctx) -> dict[str, Any]:
     settings = ctx.services["settings"]
     project_id, task_id, bundle_sha = run["project_id"], str(run["task_id"]), run["input"]["bundle_sha"]
+    scope_error = await operation_error(ctx, project_id, task_id, run["input"]["bundle_sha"])
+    if scope_error:
+        return {"passed": False, "report": scope_error}
     if bundle_sha.startswith(NO_FILES):
         return {"passed": True, "report": "This delivery has no candidate files (documents only); no file validation needed."}
     if bundle_sha.startswith(gitdelivery.PREFIX):   # code delivery: the project's tests on exactly that commit
@@ -199,13 +243,21 @@ async def _execute_publish(run: dict[str, Any], ctx) -> dict[str, Any]:
     from assistant_kernel.core import projectgit
     settings, project_id, task_id = ctx.services["settings"], run["project_id"], str(run["task_id"])
     vault = ProjectRuntimeManager(settings.data_root).ensure(project_id).vault_root
-    task, grants = await ctx.kernel.get_task(run["task_id"]), await ctx.kernel.grants(project_id)
+    scope_error = await operation_error(ctx, project_id, task_id, run["input"]["bundle_sha"])
+    if scope_error:
+        return {"outcome": "failed", "error": scope_error}
+    from assistant_kernel.core import operations
+    task = await ctx.kernel.get_task(run["task_id"])
+    if not task:
+        return {"outcome": "failed", "error": "release task is missing"}
+    external = not operations.active(task)
+    grants = await ctx.kernel.grants(project_id) if external else []
     problems, _ = await _joined_worker(ctx, projectgit.commit_release, vault, project_id, grants,
                                       f"Snapshot before release (task {task_id[:8]})", external=False)
     result = await _publish(run, ctx)
     if result.get("outcome") == "published":
         more, commits = await _joined_worker(ctx, projectgit.commit_release, vault, project_id, grants,
-                                            f"Release: {(task or {}).get('goal', '')[:72]}\n\nTask {task_id}")
+                                            f"Release: {task.get('goal', '')[:72]}\n\nTask {task_id}", external=external)
         problems += more
         result["commits"] = result.get("commits", []) + commits
     if problems:
@@ -327,7 +379,10 @@ def reconcile_publication(settings, task, run):
             or not rules.approval_valid(task, "release"):
         raise ValueError("the release check has no matching approval or run record")
     saved = run.get("result") or {}
+    from assistant_kernel.core import operations
     if bundle_sha.startswith(NO_FILES):
+        if operations.active(task):
+            operations.check_targets(task, [])
         return {"outcome": "published", "files": []}
     try:
         project_id, task_id = task["project_id"], str(task["task_id"])
@@ -335,6 +390,12 @@ def reconcile_publication(settings, task, run):
             code = gitdelivery.config(settings, project_id)
             sha = bundle_sha[len(gitdelivery.PREFIX):]
             gitdelivery.git("merge-base", "--is-ancestor", sha, code["main"], cwd=code["repo"])
+            if operations.active(task):
+                prefix = f"git://{code['main']}/"
+                paths = saved.get("files", [])
+                if any(not p.startswith(prefix) for p in paths):
+                    raise ValueError("release receipt contains an unexpected repository")
+                operations.check_targets(task, [p[len(prefix):] for p in paths])
             return {"outcome": "published", "files": saved.get("files", []),
                     "commits": saved.get("commits") or [{"repo": "code", "commit": sha, "files": []}]}
         if not re.fullmatch(r"[0-9a-f]{64}", bundle_sha):

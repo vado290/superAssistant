@@ -244,6 +244,10 @@ class GatewayService:
             except Exception:
                 log.exception("delivery of message %s failed; %s", message["message_id"],
                               "marked failed" if expired else "will retry")
+                if body.get('product_result_run'):
+                    # A transport exception can follow remote acceptance. Keep sending_at so the
+                    # kernel flags this final report for reconciliation after its uncertainty window.
+                    continue
                 if expired:
                     await self.kernel.mark_delivered(message["message_id"], external_id=None, ok=False)
                 else:
@@ -262,7 +266,8 @@ class GatewayService:
             return t("gw.no_channel")
         external = str(target.get("external_event_id") or "")
         sent = external.removeprefix("out:") if external.startswith("out:") else None
-        return self.transport.link(channels.supervisor_channel_id, sent)
+        channel_id = channels.pm_channel_id if target.get("role") == "pm" else channels.supervisor_channel_id
+        return self.transport.link(channel_id, sent)
 
     async def remind(self, now: datetime | None = None) -> None:
         now = now or datetime.now(timezone.utc)

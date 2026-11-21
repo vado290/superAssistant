@@ -159,7 +159,7 @@ def test_key_rotation_preserves_protocol_and_region(settings):
     assert current.native_base_url == 'https://native.invalid'
 
 
-def test_unimplemented_tts_does_not_pass_real_gate(settings):
+def test_unverified_tts_does_not_pass_release_gate(settings):
     model_secrets.put(settings, 'dashscope', 'secret', validated=True)
     rows = model_plan.parse('```yaml\nmodel_plan:\n- {id: M1, purpose: speak, capability: tts}\n```', settings)
     task = {'kind': 'delivery', 'stage': 'review', 'track': 'full', 'documents': {'solution_design': {'model_plan': rows}}}
@@ -183,3 +183,55 @@ def test_candidate_setup_cannot_rotate_active_provider(settings, monkeypatch):
     result = model_secrets.apply_setup_answer(settings, {'capability': 'chat'}, answer)
     assert 'new provider instance' in result
     assert model_secrets.credential(settings, 'custom_openai').api_key.get_secret_value() == 'original'
+
+
+@pytest.mark.asyncio
+async def test_provider_and_project_secret_markers_are_exclusive():
+    from unittest.mock import AsyncMock
+    from assistant_kernel.core import machine
+    from assistant_kernel.core.kernel import Kernel
+
+    q = {'id': 'q', 'text': 'setup', 'model_setup': {}, 'credential': {'key': 'private'}}
+    with pytest.raises(machine.InvalidResult, match='mutually exclusive'):
+        machine._checked_questions([q])
+    legacy = SimpleNamespace(card=AsyncMock(return_value={'items': [
+        {'item_id': 'i', 'content': {'questions': [q]}}]}))
+    with pytest.raises(machine.InvalidResult, match='mutually exclusive'):
+        await Kernel.store_secret_answers(legacy, 'p', 'i', {'q': 'dummy-value'})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('valid_audio', [True, False])
+async def test_bailian_tts_artifact_and_receipt(settings, monkeypatch, valid_audio):
+    import httpx
+    import io
+    import wave
+    from assistant_kernel.storage import ProjectRuntimeManager
+
+    configure(settings, {'schema_version': 'kernel-models.v2', 'projects': {'demo': {'purposes': {'narrate': 'tts'}}}})
+    model_secrets.put(settings, 'dashscope', 'dummy-secret', validated=True)
+    route = model_gateway.resolve(settings, 'demo', 'narrate', 'tts')
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as w:
+        w.setparams((1, 2, 24000, 0, 'NONE', 'uncompressed'))
+        w.writeframes(bytes(2400))
+    def respond(request):
+        if request.method == 'POST':
+            assert request.url.host == 'dashscope.aliyuncs.com'
+            assert request.headers['Authorization'] == 'Bearer dummy-secret'
+            assert json.loads(request.content)['input'] == {'text': 'hello', 'voice': 'Cherry'}
+            return httpx.Response(200, json={'output': {'audio': {'url':
+                'http://dashscope-result-bj.oss-cn-beijing.aliyuncs.com/test.wav?Signature=dummy-sig'}}})
+        assert request.url.scheme == 'https' and 'Authorization' not in request.headers
+        return httpx.Response(200, content=buf.getvalue() if valid_audio else b'broken')
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    if valid_audio:
+        receipt = await model_gateway.call(settings, 'demo', 'narrate', 'tts', {'text': 'hello'})
+        ref = receipt['result']['audio']
+        assert ProjectRuntimeManager(settings.data_root).resolve_vault_file('demo', ref['path']).read_bytes() == buf.getvalue()
+        assert 'dummy-sig' not in str(receipt) and 'dummy-secret' not in str(receipt)
+    else:
+        with pytest.raises(ValueError, match='WAV'):
+            await model_gateway.call(settings, 'demo', 'narrate', 'tts', {'text': 'hello'})
+    assert bool(model_secrets.capability_evidence(settings, route)) == valid_audio

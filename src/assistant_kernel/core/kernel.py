@@ -278,6 +278,7 @@ class Kernel:
         card = await self.card(project_id)
         item = next((i for i in (card or {}).get("items", []) if i["item_id"] == item_id), None)
         questions = ((item or {}).get("content") or {}).get("questions") or []
+        machine._check_secret_markers(questions)  # Also validate previously issued cards before either store is touched.
         marked = {q["id"]: q["credential"] for q in questions
                   if isinstance(q.get("credential"), dict) and q["credential"].get("key")}
         setups = {q["id"]: q["model_setup"] for q in questions if isinstance(q.get("model_setup"), dict)}
@@ -344,11 +345,23 @@ class Kernel:
         unknown, so the text gets a repeat marker). None: already handled, or a second unknown-outcome attempt is
         due — then it is marked failed instead of risking a third copy."""
         async with self.db.tx() as c:
+            # A product follow-up may already be in the recipient's channel. Reconcile it before another send.
+            unknown = await one(c, """UPDATE core.messages SET delivery_status='failed',
+                body=body || '{"delivery_unknown":true}'::jsonb WHERE message_id=%s AND delivery_status='pending'
+                AND body ? 'product_result_run' AND body ? 'sending_at'
+                AND (body->>'sending_at')::timestamptz < now() - %s RETURNING project_id, task_id, body""",
+                (message_id, self.SEND_UNKNOWN_AFTER))
+            if unknown:
+                await machine.notify(c, unknown['project_id'], 'supervisor',
+                    i18n.t('mx.product_unknown', run=unknown['body']['product_result_run'], message=message_id),
+                    task_id=unknown['task_id'])
+                return None
             row = await one(c, """UPDATE core.messages SET body = body || jsonb_build_object('sending_at', now(),
                                      'send_attempts', coalesce((body->>'send_attempts')::int, 0) + 1)
                                      || CASE WHEN body ? 'sending_at' THEN '{"maybe_duplicate": true}'::jsonb
                                              ELSE '{}'::jsonb END
-                                  WHERE message_id=%s AND delivery_status='pending' RETURNING body""", (message_id,))
+                                  WHERE message_id=%s AND delivery_status='pending'
+                                   AND NOT (body ? 'product_result_run' AND body ? 'sending_at') RETURNING body""", (message_id,))
             if row is None:
                 return None
             if int(row["body"]["send_attempts"]) > 2:
@@ -398,7 +411,7 @@ class Kernel:
                   AND p.status='active' AND p.kind<>'chief_of_staff'
                   AND EXISTS (SELECT 1 FROM core.project_lifecycle l
                               WHERE l.project_id=p.project_id AND l.lifecycle_state='ready')
-                  AND coalesce((p.settings->>'weekly_evolution')::boolean, true)
+                  AND p.settings->'weekly_evolution' = 'true'::jsonb
                   AND NOT EXISTS (SELECT 1 FROM core.tasks t WHERE t.idempotency_key=%s)
                   AND NOT EXISTS (SELECT 1 FROM core.tasks t WHERE t.project_id=p.project_id AND t.kind='evolution'
                                     AND NOT (t.state = ANY(%s)))
@@ -707,13 +720,14 @@ class Kernel:
                 FROM core.projects p JOIN core.project_lifecycle l USING(project_id)
                 WHERE p.status='active' AND l.lifecycle_state='ready' ORDER BY p.project_id""")]
 
-    async def routing_projects(self, exclude: str) -> list[dict[str, Any]]:
-        """Public registration of ready, routable projects (business and Chief of Staff, never Kernel)."""
+    async def routing_projects(self, exclude: str, *, include_kernel: bool = False) -> list[dict[str, Any]]:
+        """Public registration of ready routable projects; CoS may also see the Kernel maintenance entry."""
+        kinds = ("business", "chief_of_staff", "kernel") if include_kernel else ("business", "chief_of_staff")
         async with self.db.tx() as c:
             return list(await all_rows(c, """SELECT p.project_id, p.kind, p.settings
                 FROM core.projects p JOIN core.project_lifecycle l USING(project_id)
-                WHERE p.status='active' AND p.kind IN ('business','chief_of_staff') AND l.lifecycle_state='ready'
-                    AND p.project_id<>%s ORDER BY p.project_id LIMIT 100""", (exclude,)))
+                WHERE p.status='active' AND p.kind = ANY(%s) AND l.lifecycle_state='ready'
+                    AND p.project_id<>%s ORDER BY p.project_id LIMIT 100""", (list(kinds), exclude)))
 
     async def routing_project_ids(self, exclude: str) -> list[str]:
         return [r["project_id"] for r in await self.routing_projects(exclude)]

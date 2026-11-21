@@ -25,7 +25,7 @@ ROW_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,15}$")
 MAX_ROWS = 50
 PER_MONTH = {"per_day": 30.0, "per_week": 30.0 / 7, "per_month": 1.0}
 UNITS = ("tokens", "calls", "turns", "audio_minutes", "characters")
-BUILD_GATES = {("design", "build"), ("requirements", "build")}
+BUILD_GATES = {("design", "build"), ("requirements", "build"), ("operate", "build")}
 
 
 def parse(markdown: str, settings=None) -> list[dict[str, Any]] | None:

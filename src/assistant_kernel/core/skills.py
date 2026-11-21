@@ -14,7 +14,7 @@ import json
 import os
 import re
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -140,7 +140,16 @@ def template_skills() -> list[Skill]:
 
 def shared_context(data_root: Path) -> list[Skill]:
     folder = data_root / "vaults" / SHARED_CONTEXT_HOME / "knowledge" / "shared"
-    return [parse(folder / name) for name in SHARED_FILES if (folder / name).is_file()]
+    documents = []
+    for name in SHARED_FILES:
+        path = folder / name
+        if path.is_file():
+            document = parse(path)
+            if not document.load:
+                default = parse(Path(__file__).parent / "shared_template" / name)
+                document = replace(document, load=default.load)
+            documents.append(document)
+    return documents
 
 
 def project_config(vault: Path) -> dict[str, Any]:
@@ -186,13 +195,25 @@ def select(vault: Path, data_root: Path, **context: Any) -> Selection:
     """The skills of the agent named by `role` (its own folder) that its load rules pick for this run."""
     chosen = [s for s in project_skills(vault, context["role"]) if matches(s.load, **context)]
     shared = [s for s in shared_context(data_root) if matches(s.load, **context)]
-    return Selection(always=tuple(s for s in chosen if not s.on_demand),
-                     on_demand=tuple(s for s in chosen if s.on_demand), shared=tuple(shared))
+    def deferred(skill):
+        return skill.on_demand or context.get("stage") in (skill.load.get("on_demand_stages") or ())
+
+    return Selection(always=tuple(s for s in chosen if not deferred(s)),
+                     on_demand=tuple(s for s in chosen if deferred(s)), shared=tuple(shared))
 
 
 def digest(paths: list[Path]) -> str:
-    h = hashlib.sha256(b"core-skills.v1\0")
+    h = hashlib.sha256(b"core-skills.v2\0")
+    files = set(paths)
     for path in paths:
+        if path.name == "SKILL.md":
+            for folder in ("references", "scripts"):
+                for support in (path.parent / folder).rglob("*"):
+                    if support.is_symlink():
+                        raise ValueError("skill support files cannot be symbolic links")
+                    if support.is_file() and "__pycache__" not in support.parts and not any(part.startswith(".") for part in support.relative_to(path.parent).parts):
+                        files.add(support)
+    for path in sorted(files):
         h.update(path.as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
     return h.hexdigest()
 
@@ -219,7 +240,7 @@ def _install(skill: Skill, target: Path) -> None:
     shutil.copytree(skill.path.parent, target)
     text = (target / "SKILL.md").read_text("utf-8")
     stamp = (f'  template: {{name: {skill.name}, version: "{skill.version}", sha: "{body_sha(skill.body)}", '
-             f'content_sha: "{_content_sha(target / "SKILL.md")}"}}')
+             f'content_sha: "{_content_sha(target / "SKILL.md")}", support_sha: "{_support_sha(target)}"}}')
     text = re.sub(r"(\nmetadata:\n)", lambda m: m.group(1) + stamp + NL, text, count=1)
     (target / "SKILL.md").write_text(text, "utf-8", newline="\n")
 
@@ -293,6 +314,10 @@ def _support_files(folder: Path) -> dict[str, str]:
             and not any(part.startswith(".") or part == "__pycache__" for part in p.relative_to(folder).parts)}
 
 
+def _support_sha(folder: Path) -> str:
+    return hashlib.sha256(json.dumps(_support_files(folder), sort_keys=True).encode()).hexdigest()
+
+
 def refresh_unmodified(vault: Path, known: dict[str, str] | None = None) -> tuple[list[str], list[str]]:
     """Refresh proven-unmodified copies; return refreshed names and conservatively kept names.
 
@@ -306,10 +331,15 @@ def refresh_unmodified(vault: Path, known: dict[str, str] | None = None) -> tupl
         template = templates.get(copy.name)
         if template is None:
             continue
-        if _support_files(copy.path.parent) != _support_files(template.path.parent):
+        support = _support_files(copy.path.parent)
+        template_support = _support_files(template.path.parent)
+        baseline_support = copy.template.get("support_sha")
+        # Legacy copies with no support files cannot contain customized support.
+        support_unmodified = (_support_sha(copy.path.parent) == baseline_support if baseline_support else not support)
+        if support != template_support and not support_unmodified:
             kept.append(copy.name)
             continue
-        if _content_sha(copy.path) == _content_sha(template.path):
+        if _content_sha(copy.path) == _content_sha(template.path) and support == template_support:
             continue
         baseline = copy.template.get("content_sha")
         unmodified = bool(baseline) and _content_sha(copy.path) == baseline

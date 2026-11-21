@@ -31,13 +31,12 @@ def test_cos_creation_contract_and_legacy_defaults():
     assert ordinary["project_kind"] == "business"
     cos = rules.project_spec({**ordinary, "project_kind": "chief_of_staff"})
     assert cos["capabilities"] == [] and cos["project_access"]["mode"] == "self"
-    for patch in ({"project_kind": "kernel"}, {"capabilities": ["routing"]},
-                  {"capabilities": ["shared_context"]}, {"capabilities": ["kernel_maintenance"]},
+    for patch in ({"project_kind": "kernel"}, {"capabilities": ["kernel_maintenance"]},
                   {"delivery": "git-repo"},
                   {"directories": [{"path": "/outside", "access": "write"}]}):
         with pytest.raises(ValueError):
             rules.project_spec({**cos, **patch})
-    assert rules.project_spec({**cos, "capabilities": ["project_management"]})["capabilities"] == ["project_management"]
+    assert rules.project_spec({**cos, "capabilities": ["routing", "project_management", "shared_context"]})["capabilities"] == ["project_management", "routing", "shared_context"]
 
 
 def test_profile_is_visible_to_pm():
@@ -112,6 +111,8 @@ async def test_weekly_schedule_skips_cos_and_incomplete_projects(kernel):
     now = datetime.now(timezone.utc)
     due = now + timedelta(days=(6 - now.weekday()) % 7)
     due = due.replace(hour=5, minute=5, second=0, microsecond=0)
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET settings=settings || '{\"weekly_evolution\":true}'::jsonb")
     queued = await kernel.schedule_evolution(due)
     assert "p1" in queued and "chief-of-staff" not in queued and "not-ready" not in queued
     assert await kernel.schedule_evolution(due) == []
@@ -175,7 +176,7 @@ async def test_review_profile_is_frozen_and_migration_can_repeat(kernel):
     assert (await kernel.get_task(second["task_id"]))["review_profile"] == "kernel_maintenance"
 
 
-async def test_cos_does_not_read_legacy_catalog_or_route(kernel, monkeypatch):
+async def test_cos_uses_bounded_catalog_and_route(kernel, monkeypatch):
     from assistant_kernel.core import machine
     from assistant_kernel.core.executors import common
     await kernel.ensure_project("chief-of-staff", kind="chief_of_staff")
@@ -185,9 +186,10 @@ async def test_cos_does_not_read_legacy_catalog_or_route(kernel, monkeypatch):
     note = await common.project_catalog_for_run(kernel, kernel.settings, {"project_id": "chief-of-staff"})
     assert "disabled" in note and "unknown" in note
     async with kernel.db.tx() as c:
-        with pytest.raises(machine.InvalidResult, match="not legacy routing"):
-            await machine._route(c, "chief-of-staff", {"body": {"text": "consider priorities"}},
-                                 {"project_id": "p1", "handoff": "a request"})
+        with pytest.raises(machine.InvalidResult, match="requires approval"):
+            await machine._route(c, "chief-of-staff", {"body": {"text": "consider priorities"},
+                "message_id": "00000000-0000-0000-0000-000000000001", "user_id": "u1"},
+                {"project_id": "p1", "handoff": "a request"})
 
 
 async def test_cos_contract_reaches_model(kernel, sim, dispatcher, kernel_settings, management, fake_harness):
@@ -244,7 +246,7 @@ async def test_cos_uses_current_public_operation_and_daily_roles(kernel, sim, di
     installed = {s.name: s for s in skills.project_skills(vault, "pm")}
     shipped = {s.name: s for s in skills.template_skills()}
     assert installed["assistant-operation"].version == shipped["assistant-operation"].version
-    assert "Chief of Staff scope" in installed["assistant-operation"].body
+    assert "CoS methods" in installed["assistant-operation"].body
     for role in ("pm", "supervisor"):
         assert "Ongoing operation" in (vault / "agents" / role / "role.md").read_text("utf-8")
 
@@ -256,7 +258,8 @@ def test_operational_cos_charter_is_valid_and_explicit_about_rollout():
     assert spec["project_kind"] == "chief_of_staff"
     assert spec["project_access"]["read_scopes"] == ["catalog", "summary"]
     assert spec["project_access"]["include_future"] is False
-    assert "never claim it was sent" in text and "P2" not in text and "P3" not in text
+    assert "approved new-project preparation through normal bootstrap" in text
+    assert "normal charter and approval" not in text
     assert spec["pm_role"] and spec["supervisor_role"]
 
 
@@ -324,7 +327,29 @@ async def test_cos_supervisor_refuses_grant_before_card(kernel, kernel_settings,
     result = await execute_supervisor(run, ctx)
     assert result["_grant"] is None
     assert "cannot receive external directory grants" in result["_grant_error"]
-    assert "assistant-chief-of-staff@1.0.0" in result["skills"]
+    shipped = next(s for s in skills.template_skills() if s.name == "assistant-chief-of-staff")
+    assert shipped.label in result["skills"]
+
+
+@pytest.mark.parametrize("file", ["organization.md", "environment.md", "conventions.md"])
+async def test_cos_proposes_all_shared_files(kernel, sim, kernel_settings, project_files, fake_harness, file):
+    from types import SimpleNamespace
+    from assistant_kernel.core.executors.supervisor import execute_supervisor
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='p1'")
+    (project_files / "project.yaml").write_text("project_id: p1\nlayout_version: 2\ncapabilities: [project_management]\n", "utf-8")
+    from assistant_kernel.core import skills
+    skills.install_templates(project_files, frozenset({"project_management"}), "chief_of_staff")
+    await kernel.receive("p1", role="supervisor", text="Update shared context")
+    run = await kernel.claim("cos-shared-boundary")
+    fake_harness.script("supervisor", {"reply": "proposal", "propose_shared_update": {
+        "file": file, "section": "x", "content": "y", "reason": "test"}})
+    ctx = SimpleNamespace(kernel=kernel, services={"settings": kernel.settings, "harness": fake_harness},
+                          cancel=__import__("asyncio").Event())
+    await kernel.complete(run, await execute_supervisor(run, ctx))
+    item = await sim.item("p1")
+    assert item["content"]["decision"] == "shared_update"
+    assert item["content"]["data"]["file"] == file
 
 
 def test_runtime_skill_selection_checks_identity_and_effective_capabilities(kernel_settings, project_files):
@@ -339,6 +364,78 @@ def test_runtime_skill_selection_checks_identity_and_effective_capabilities(kern
         cos = load_agent(kernel_settings, "p1", role, purpose=purpose, project_kind="chief_of_staff")
         assert not any(label.startswith("assistant-chief-of-staff@") for label in ordinary.skill_labels)
         assert any(label.startswith("assistant-chief-of-staff@") for label in cos.skill_labels)
-        for skill in skills.project_skills(project_files, role):
-            if set(skill.load.get("capabilities") or ()) - {"project_management"}:
-                assert skill.label not in cos.skill_labels
+        assert any(label.startswith("assistant-shared-context@") for label in cos.skill_labels)
+        assert any(label.startswith("assistant-triage-routing@") for label in cos.skill_labels)
+        assert not any(label.startswith("assistant-kernel-maintenance@") for label in cos.skill_labels)
+
+
+async def test_cos_handoff_waits_for_approval_and_enters_target_pm(kernel):
+    """CoS prepares a visible handoff; approval is the only point that writes to the target project."""
+    project = kernel.settings.data_root / "vaults" / "p1"
+    project.mkdir(parents=True)
+    (project / "project.yaml").write_text("project_id: p1\ncapabilities: [routing]\n", "utf-8")
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='p1'")
+    received = await kernel.receive("p1", role="supervisor", text="请让交易项目实现风控改动", user_id="u1")
+    run = await kernel.claim("cos-handoff")
+    await kernel.complete(run, {
+        "decision": "route", "reply": "我已整理好这项执行请求，请确认发送。",
+        "_capabilities": ["routing"],
+        "route": {"project_id": "p2", "target_role": "pm",
+                   "reason": "该项目负责交易风控", "handoff": "用户原话：请让交易项目实现风控改动\n预期结果：评估并推进具体修改"},
+    })
+    item = next(i for i in (await kernel.card("p1"))["items"] if i["content"]["decision"] == "handoff")
+    assert item["content"]["data"]["target_role"] == "pm"
+    assert item["content"]["data"]["reason"] == "该项目负责交易风控"
+    async with kernel.db.tx() as c:
+        assert await one(c, "SELECT 1 FROM core.messages WHERE project_id='p2' AND direction='inbound'") is None
+    await kernel.act("p1", item["item_id"], "approve", user_id="u1")
+    async with kernel.db.tx() as c:
+        target = await one(c, "SELECT role, body FROM core.messages WHERE project_id='p2' AND direction='inbound'")
+        triage = await one(c, "SELECT run_type, purpose FROM core.runs WHERE project_id='p2' AND run_type='triage'")
+    assert target["role"] == "pm" and target["body"]["handoff_from"] == "p1"
+    assert target["body"]["text"] == item["content"]["data"]["handoff"]
+    assert triage == {"run_type": "triage", "purpose": "default"}
+
+
+async def test_cos_handoff_rejection_sends_nothing(kernel):
+    project = kernel.settings.data_root / "vaults" / "p1"
+    project.mkdir(parents=True)
+    (project / "project.yaml").write_text("project_id: p1\ncapabilities: [routing]\n", "utf-8")
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='p1'")
+    await kernel.receive("p1", role="supervisor", text="请询问另一个项目", user_id="u1")
+    run = await kernel.claim("cos-handoff-reject")
+    await kernel.complete(run, {
+        "reply": "我整理好了，请确认。", "_capabilities": ["routing"],
+        "route": {"project_id": "p2", "target_role": "supervisor", "handoff": "请评估当前部署情况"},
+    })
+    item = next(i for i in (await kernel.card("p1"))["items"] if i["content"]["decision"] == "handoff")
+    await kernel.act("p1", item["item_id"], "reject", user_id="u1")
+    async with kernel.db.tx() as c:
+        assert await one(c, "SELECT 1 FROM core.messages WHERE project_id='p2' AND direction='inbound'") is None
+
+
+async def test_handoff_recipient_cannot_forward_again(kernel):
+    project = kernel.settings.data_root / "vaults" / "p1"
+    project.mkdir(parents=True)
+    (project / "project.yaml").write_text("project_id: p1\ncapabilities: [routing]\n", "utf-8")
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='p1'")
+    await kernel.receive("p1", role="supervisor", text="转交给 p2", user_id="u1")
+    source_run = await kernel.claim("cos-handoff-loop")
+    await kernel.complete(source_run, {
+        "decision": "route", "reply": "确认发送", "_capabilities": ["routing"],
+        "route": {"project_id": "p2", "target_role": "supervisor", "handoff": "请直接评估"},
+    })
+    item = next(i for i in (await kernel.card("p1"))["items"] if i["content"]["decision"] == "handoff")
+    await kernel.act("p1", item["item_id"], "approve", user_id="u1")
+    target_run = await kernel.claim("target-consult")
+    await kernel.complete(target_run, {
+        "reply": "收到，但不能继续自动转交。", "_capabilities": ["routing"],
+        "route": {"project_id": "p1", "target_role": "supervisor", "handoff": "循环"},
+    })
+    async with kernel.db.tx() as c:
+        rows = await (await c.execute(
+            "SELECT project_id, direction FROM core.messages WHERE body->>'handoff_from' IS NOT NULL ORDER BY created_at")).fetchall()
+    assert len(rows) == 1

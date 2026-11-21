@@ -252,18 +252,30 @@ def build_server(scope: Scope) -> MCPServer:
         digest = hashlib.sha256(data).hexdigest()
         return {"uri": uri, "text": data.decode("utf-8"), "sha256": digest, "size": len(data)}
 
+    async def check_operation_target(uri):
+        from assistant_kernel.core import operations
+        async with Database(settings).tx() as c:
+            task = await one(c, "SELECT * FROM core.tasks WHERE task_id::text=%s AND project_id=%s", (scope.task_id, project_id))
+        if task and operations.active(task):
+            prefix = "workspace://project/"
+            if not uri.startswith(prefix):
+                raise PermissionError("operation cannot modify external roots")
+            operations.check_targets(task, [uri[len(prefix):]])
+
     @tool(SCOPED_WRITE)
-    def write_candidate_file(target_uri: str, content: str, expected_sha256: str | None = None,
+    async def write_candidate_file(target_uri: str, content: str, expected_sha256: str | None = None,
                              expected_state: str | None = None) -> dict:
         """Write a candidate copy for an authorized formal target; never publish it."""
+        await check_operation_target(target_uri)
         result = workspace.write_candidate(roots, target_uri, content, expected_sha256, expected_state)
         relative = str(result["candidate_uri"])[len("workspace://candidate/"):]
         base = f"vault://{project_id}/runs/{scope.task_id}/candidate"
         return {**result, "candidate_vault_uri": f"{base}/{relative}", "manifest_vault_uri": f"{base}/manifest.json"}
 
     @tool(SCOPED_WRITE)
-    def delete_candidate_file(target_uri: str, expected_sha256: str) -> dict:
+    async def delete_candidate_file(target_uri: str, expected_sha256: str) -> dict:
         """Stage a hash-guarded deletion in this task's candidate manifest."""
+        await check_operation_target(target_uri)
         return workspace.delete_candidate(roots, target_uri, expected_sha256)
 
     @tool(READ_ONLY)
@@ -291,6 +303,11 @@ def build_server(scope: Scope) -> MCPServer:
             raise FileNotFoundError("this invocation has no task documents")
         return row["documents"] or {}
 
+    async def document_task():
+        async with Database(settings).tx() as c:
+            return await one(c, "SELECT execution_mode, kind FROM core.tasks WHERE task_id::text=%s AND project_id=%s",
+                             (scope.task_id, project_id))
+
     def document_kind(kind: str) -> str:
         if kind not in drafts.KINDS:
             raise ValueError(f"unknown document kind {kind!r}; one of " + ", ".join(drafts.KINDS))
@@ -300,7 +317,7 @@ def build_server(scope: Scope) -> MCPServer:
     async def read_task_document(kind: str) -> dict:
         """Read one of this task's documents: the current stage's working draft, else the current revision."""
         document = (await task_documents()).get(document_kind(kind))
-        if kind in drafts.editable(scope.stage):
+        if kind in drafts.editable(scope.stage, await document_task()):
             draft = drafts.ensure(settings, project_id, scope.task_id, kind, document)
             return {"kind": kind, "source": "draft", "markdown": draft["markdown"],
                     "sha256": drafts.text_sha(draft["markdown"]), "revision_sha256": draft["base_sha256"]}
@@ -314,7 +331,7 @@ def build_server(scope: Scope) -> MCPServer:
         """Edit the current stage's document draft or the working notes: exact-text edits [{old, new}] (each old
         must occur exactly once), or the whole text as content. Kernel saves the draft as a new revision when the
         turn ends."""
-        allowed = drafts.editable(scope.stage)
+        allowed = drafts.editable(scope.stage, await document_task())
         if document_kind(kind) not in allowed:
             raise PermissionError(f"stage {scope.stage!r} can only edit {sorted(allowed)}, not {kind!r}")
         if (edits is None) == (content is None):
@@ -417,7 +434,11 @@ def build_server(scope: Scope) -> MCPServer:
             task = await one(c, "SELECT * FROM core.tasks WHERE task_id::text=%s AND project_id=%s",
                              (scope.task_id, project_id))
         approval = "requirements" if task and task.get("track") == "quick" else "design"
-        if not task or not rules.approval_valid(task, approval):
+        from assistant_kernel.core import operations
+        if task and operations.active(task):
+            raise PermissionError("model preflight requires the standard approved design flow")
+        valid = task and rules.approval_valid(task, approval)
+        if not valid:
             raise PermissionError("model preflight requires the approved design or brief solution")
         document = task["documents"].get(model_plan.plan_document(task)) or {}
         row = next((r for r in document.get("model_plan") or [] if r["purpose"] == purpose), None)

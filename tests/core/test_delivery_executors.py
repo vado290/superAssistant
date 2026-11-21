@@ -237,7 +237,7 @@ async def test_failure_before_journal_still_records_writer_stop(kernel_settings,
     monkeypatch.setattr(delivery, "_publish", fail)
     monkeypatch.setattr(projectgit, "commit_release", snapshot)
     ctx = SimpleNamespace(services={"settings": kernel_settings},
-                          kernel=SimpleNamespace(get_task=AsyncMock(return_value={}), grants=AsyncMock(return_value=[])))
+                          kernel=SimpleNamespace(get_task=AsyncMock(return_value={"kind": "delivery", "execution_mode": "standard"}), grants=AsyncMock(return_value=[])))
     run = {"project_id": "p1", "task_id": "t1", "run_id": "r1", "input": {"bundle_sha": "abc"}}
     with pytest.raises(ValueError, match="bad candidate"):
         await execute_publish(run, ctx)

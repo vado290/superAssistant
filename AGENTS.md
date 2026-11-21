@@ -32,7 +32,8 @@ This repository is the Kernel of the personal super assistant: the control core 
 - Code holds only hard boundaries (identity, Project Access, no target writes); the working method lives in the
   `assistant-chief-of-staff` skill (installed only where `load.project_kinds` matches the database kind).
 - Routing directory = public registration (name, purpose, charter routing section); portfolio content = Project Access.
-- See `docs/CHIEF_OF_STAFF_PLAN.md`. No automatic CoS reviews or shared-background migration yet.
+- CoS may make one explicit-user-request handoff; target projects retain execution. Shared background has one Kernel-owned source, is injected read-only, and CoS maintains all three shared files by proposing section updates through approval. No automatic CoS reviews or private-background migration yet.
+- See `docs/CHIEF_OF_STAFF_PLAN.md`.
 
 ## Layout (short)
 - `src/assistant_kernel/core/` — the control core (see ARCHITECTURE.md for each module)
@@ -43,3 +44,10 @@ This repository is the Kernel of the personal super assistant: the control core 
 - `tests/core/` — tests of the control core; `tests/` — tests of harness and services
 - `scripts/deploy.ps1` — the user's deploy (build wheel → test venv tests → prod venv → migrate → restart)
 - `docs/` — plans and records (`REBUILD_PLAN.md`, `ROUND2_PLAN.md`, `ROUND3_PLAN.md`)
+
+
+## PM operation delivery
+- Operation reuses delivery/quick with a recorded user request and an opt-in project setting; existing tasks stay standard.
+- Keep scope, lease, current brief, candidate validation and final release approval bound together. Daily reports do not publish.
+- Project skills improve methods, not permissions. Preserve customized support files and keep native discovery aligned with selection.
+- Regression coverage includes tests/core/test_operations.py and the normal full/quick, evolution, tool and harness suites.

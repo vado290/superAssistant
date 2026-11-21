@@ -34,6 +34,7 @@ def fill(text: str, values: dict[str, str]) -> str:
 # Heading keys (any language's heading is found, ROUND6).
 CHARTER_ONLY_IN_TASK = ("creation", "profile", "revision_log")
 ARCHIVE_TITLE = "archive"   # collected while creating the project; goes to knowledge/background.md (0.45.6)
+CHARTER_GUIDANCE = "> Record durable project goals and boundaries here. Keep agent responsibilities in the corresponding role.md and dated local facts in background.md. Refer to the applicable shared convention and document any project-specific exception. Keep private facts out of routing text."
 ROLE_SECTIONS = {"pm": "pm_notes", "supervisor": "supervisor_notes"}
 
 
@@ -51,7 +52,7 @@ def render_charter(spec: dict[str, Any], draft: str, created: str, task_id: str)
     body = "\n".join(line for line in body.splitlines() if not line.startswith("# ")).strip()   # its own title goes
     header = i18n.t("files.charter_header", name=spec["display_name"], project_id=spec["project_id"],
                     created=created, task=task_id[:8]) + "\n\n"
-    return header + drop_section(body, ARCHIVE_TITLE).strip() + "\n"
+    return header + CHARTER_GUIDANCE + "\n\n" + drop_section(body, ARCHIVE_TITLE).strip() + "\n"
 
 
 def write_project_files(settings, spec: dict[str, Any]) -> list[str]:
@@ -69,7 +70,7 @@ def write_project_files(settings, spec: dict[str, Any]) -> list[str]:
     runtime.ensure(spec["project_id"])
     created = datetime.now(timezone.utc).date().isoformat()
     see = i18n.t("files.see_charter")
-    values = {"project_id": spec["project_id"], "display_name": spec["display_name"], "purpose": spec["purpose"],
+    values = {"charter_guidance": CHARTER_GUIDANCE, "project_id": spec["project_id"], "display_name": spec["display_name"], "purpose": spec["purpose"],
               "created_at": created, "industry": see, "organization": see, "users": see, "notes": see}
     written = []
     # project.yaml first: it marks the vault as ours, so an interrupted run can be repeated.

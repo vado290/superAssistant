@@ -11,7 +11,7 @@ from assistant_kernel.core import grants, iterlog, rules
 from assistant_kernel.core.runtime import DEFAULT_TZ, local_time
 from assistant_kernel.core import skills as skill_rules
 from assistant_kernel.core.executors.common import (
-    DOMAIN_BRIEF, PROFILE_HEADING, READ_ONLY_TOOLS, USER_PROFILE, call_for_json, capabilities, charter, knowledge_text, load_agent,
+    DOMAIN_BRIEF, PROFILE_HEADING, OPERATION_READ_ONLY_TOOLS, READ_ONLY_TOOLS, USER_PROFILE, call_for_json, capabilities, charter, knowledge_text, load_agent,
     project_catalog_for_run, prompt_text, read_document, render_documents,
 )
 
@@ -37,7 +37,7 @@ REASONS = {
     "grant_approved": "the user approved the directory access you proposed (effective from the next turn)",
     "grant_rejected": "the user did not approve the directory access you proposed",
 }
-KIND_NAMES = {"delivery": "delivery", "evolution": "weekly review (self-improvement)", "bootstrap": "project creation"}
+KIND_NAMES = {"delivery": "delivery", "evolution": "on-demand review (self-improvement)", "bootstrap": "project creation"}
 TRACK_NAMES = {"full": "full track (requirements → design → build → review → release)",
                "quick": "quick track (requirements with a brief solution → build → release)"}
 
@@ -55,11 +55,19 @@ def model_gates(settings, task: dict[str, Any]) -> dict[str, dict[str, str]]:
 
 
 def allowed_moves(task: dict[str, Any], gates: dict[str, dict[str, str]] | None = None) -> str:
-    lines = [f"Current track: {TRACK_NAMES.get(task.get('track', 'full'))}"]
+    lines = [f"Current track: {TRACK_NAMES.get(task.get('track', 'full'))}",
+             f"Execution mode: {task.get('execution_mode', 'standard')}"]
     current = (gates or {}).get(task.get("track", "full"), {})
     for target in sorted(rules.stage_moves(task), key=STAGE_ORDER.index):
         approve = rules.approvals_needed(task, target)
-        error = rules.move_error(task, target, approving=tuple(approve)) or current.get(target)
+        planned = task
+        if task.get("execution_mode") == "operation" and task["stage"] == "operate" and target == "build":
+            from assistant_kernel.core import operations
+            try:
+                planned = {**task, "documents": {**task["documents"], "operation_authority": operations.authority(task)}}
+            except ValueError:
+                pass
+        error = rules.move_error(planned, target, approving=tuple(approve)) or current.get(target)
         if error:
             lines.append(f"- {target}: not possible now ({error})")
         else:
@@ -187,7 +195,8 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     caps = await asyncio.to_thread(capabilities, settings, project_id)
     project_kind = await kernel.project_kind(project_id)
     if project_kind == "chief_of_staff":
-        caps = caps & {"project_management"}  # Chief of Staff has no routing/shared-context authority
+        # CoS identity grants bounded business routing and shared-background proposals; Kernel still enforces writes.
+        caps = caps | {"routing", "project_management", "shared_context"}
     config = await asyncio.to_thread(load_agent, settings, project_id, "supervisor", purpose=purpose,
                                      task_kind=task["kind"] if task else None, project_kind=project_kind)
     card = await kernel.card(project_id)
@@ -209,7 +218,7 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     fixed.append(prompt_text(PURPOSE_PROMPT[purpose]))
     if "project_management" in caps and purpose == "evaluate":
         fixed.append(prompt_text("supervisor-kernel"))
-    if "shared_context" in caps and purpose == "consult" and project_kind == "kernel":
+    if "shared_context" in caps and purpose == "consult" and project_kind == "chief_of_staff":
         fixed.append(prompt_text("supervisor-shared"))
     if "routing" in caps and purpose == "consult":
         fixed.append(prompt_text("routing"))
@@ -270,16 +279,34 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     images, image_note, _ = select_images(await kernel.image_inputs(run))
     parsed, model_result = await call_for_json(
         ctx, run, config, "\n\n".join(sections) + image_note, task_id=str(task_id) if task_id else None, stage=None,
-        session_id=None, tools=READ_ONLY_TOOLS, sandbox="read-only", images=images,
+        session_id=None, tools=OPERATION_READ_ONLY_TOOLS if task and task.get("execution_mode") == "operation" else READ_ONLY_TOOLS, sandbox="read-only", images=images,
         stable_prefix="\n\n".join(stable_sections))
     if parsed is None:
         return {"decision": "invalid_output", "raw": model_result.final_text[:2000],
                 "model_metadata": model_result.metadata}
     update = parsed.get("propose_shared_update")
-    if isinstance(update, dict) and "shared_context" in caps:
-        # Show the user what the section says now next to the proposal.
-        update["before"] = await asyncio.to_thread(skill_rules.shared_section, settings.data_root,
-                                                   str(update.get("file", "")), str(update.get("section", "")))
+    if isinstance(update, dict) and project_kind == "chief_of_staff" and purpose == "consult" and "shared_context" in caps:
+        file, section = str(update.get("file", "")), str(update.get("section", ""))
+        before = await asyncio.to_thread(skill_rules.shared_section, settings.data_root, file, section)
+        if before:
+            # The first pass identifies the target. Only this consultation needs its full current section.
+            revision_prompt = "\n\n".join([*sections, f"Current shared section: {file} / {section}\n{before}",
+                "Finalize the requested revision against this text. Preserve unrelated details and exceptions. "
+                "Return a consultation reply and a proposal for the same file and section, or ask for clarification."])
+            revised, model_result = await call_for_json(
+                ctx, run, config, revision_prompt + image_note, task_id=str(task_id) if task_id else None,
+                stage=None, session_id=None, tools=READ_ONLY_TOOLS, sandbox="read-only", images=images,
+                stable_prefix="\n\n".join(stable_sections))
+            if revised is None:
+                return {"decision": "invalid_output", "raw": model_result.final_text[:2000],
+                        "model_metadata": model_result.metadata}
+            parsed = revised
+            update = parsed.get("propose_shared_update")
+            if update is not None and (not isinstance(update, dict) or
+                                       (update.get("file"), update.get("section")) != (file, section)):
+                return {"decision": "invalid_output", "raw": "Shared update changed its target during revision"}
+        if isinstance(update, dict):
+            update["before"] = before
     requested = parsed.get("directory") if parsed.get("decision") == "propose_grant" else parsed.get("propose_grant")
     checked: dict[str, Any] = {"_grant": None, "_grant_error": None}
     if isinstance(requested, dict):   # a directory grant: checked here (filesystem), written by the state machine

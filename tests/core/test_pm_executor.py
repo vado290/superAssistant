@@ -87,7 +87,8 @@ async def ask_then_answer(kernel, sim, dispatcher, fake_harness, reply, between=
     dispatcher.scripts.add("supervisor:evaluate", next_step("requirements", "再补充一点"))
     await settle(dispatcher)
     second = fake_harness.calls[-1]
-    assert first.physical_session_id is None and second.physical_session_id is not None
+    assert first.physical_session_id is None
+    assert (second.physical_session_id is None) == bool(between)
     return task_id, first.prompt, second.prompt
 
 
@@ -120,8 +121,8 @@ async def test_s22_config_change_between_turns(kernel, sim, dispatcher, fake_har
     _, fresh, resumed = await ask_then_answer(kernel, sim, dispatcher, fake_harness, reply,
                                               between=lambda: role.write_text("这是日报项目的 PM，注意保密。", "utf-8"))
     assert "这是日报项目的 PM。" in fresh
-    assert "A resumed turn of the same session" in resumed and "这是日报项目的 PM，注意保密。" in resumed and "Artifact conventions" in resumed
-    assert "## Output (required)" not in resumed and "## Documents in effect" not in resumed
+    assert "A resumed turn of the same session" not in resumed and "这是日报项目的 PM，注意保密。" in resumed and "Artifact conventions" in resumed
+    assert "## Output (required)" in resumed and "## Documents in effect" in resumed
 
 
 async def test_draft_snapshot_creates_a_revision_and_invalidates_the_approval(kernel, sim, dispatcher,

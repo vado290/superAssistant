@@ -619,6 +619,9 @@ async def test_s21_weekly_evolution_queues_once(kernel, sim):
         await c.execute("""UPDATE core.projects SET settings='{"weekly_evolution": false}' WHERE project_id='p2'""")
     sunday = datetime(2026, 10, 18, 13, 5, tzinfo=ZoneInfo("Asia/Shanghai"))
     assert await kernel.schedule_evolution(sunday - timedelta(minutes=10)) == []
+    assert await kernel.schedule_evolution(sunday) == []  # reviews are opt-in, not a project obligation
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET settings = settings || '{\"weekly_evolution\": true}' WHERE project_id='p1'")
     assert await kernel.schedule_evolution(sunday) == ["p1"]
     assert await kernel.schedule_evolution(sunday + timedelta(hours=5)) == []
     async with kernel.db.tx() as c:

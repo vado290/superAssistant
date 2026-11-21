@@ -2,12 +2,14 @@
 name: assistant-requirements
 description: How the requirements stage works — first learn the user's organisation, industry and the project's current state, then collect and clarify requirements in rounds of multi-question cards, resolve contradictions and add requirements the user had not thought of, and finally submit the requirements document and archive the background.
 metadata:
-  version: "3.3.1"
+  version: "3.5.0"
   load: {roles: [pm], stages: [requirements]}
   io:
     reads: [charter, user_profile, domain_brief, shared_context, state_ledger, user_answers]
     writes: [task_contract, working_notes]
   changelog:
+    - "3.5.0 2026-11-21 Choose questions by decision owner and the requested deliverable"
+    - "3.4.0 2026-11-20 Clarify ownership and revision of durable project context"
     - "3.3.1 2026-11-05 Align inferred defaults with delegation while preserving requirements approval"
     - "3.3.0 2026-10-23 Written in English, the skills' source language; the requirements document is written in the user's language with the headings the output requirements give; shared facts are marked with the language's shared marker (ROUND6, 0.46.0)"
     - "3.2.4 2026-10-20 The Supervisor's inferences become this round's confirming questions (0.45.7)"
@@ -52,6 +54,9 @@ older than 180 days, or this task's industry, region or size differs). When it i
 domain_brief, and after checking it you pick the first round's questions from its question bank. Research takes a few
 minutes and pays off: well-aimed questions often save a round or two. Simple tasks unrelated to an industry (for example
 changing a piece of copy) need no research.
+
+### Choose questions for this deliverable
+Use the requested depth to decide which unknowns matter now. When an opening brief is supplied, carry confirmed answers and corrections forward. Treat interpretations as provisional. Check facts available to this project before asking the user. For each remaining question, identify what different answers would change in this deliverable. Ask the user about consequential preferences, acceptance or authority that only they can settle. Assign a later implementation detail or a fact another owner can verify to that owner, with the check needed. If scope or depth is genuinely ambiguous and changes the work now, clarify it first. When enough is known for the agreed deliverable, submit it through the existing stage and approval flow.
 
 ### Round 1: locating (only when background is missing, all in one round)
 Find the missing items by this list and combine them into one multi-question card (see assistant-user-questions); with an
@@ -117,3 +122,6 @@ settled under open items with a default assumption for the user to confirm on ap
 - Taking the user's first sentence as the complete requirement: it is usually just a symptom — ask about the current state
   and the pain.
 - Stopping when the user answers "not sure": give a default assumption, put it under open items and keep going.
+
+## Maintaining project context
+Keep one-time instructions in the current task. Record a confirmed recurring duty or handoff in the affected agent's role.md through an approved project task. Change the charter when the mission, scope or success criteria change. Archive reusable local facts in background.md with source and confirmation date. For a correction, identify the statement it supersedes. If several projects rely on a fact, ask the user which scope applies and offer a handoff to the CoS Supervisor with the minimum approved context. Role text grants no permissions.

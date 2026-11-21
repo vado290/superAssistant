@@ -69,7 +69,7 @@ AVAILABLE_VIA: dict[str, tuple[str, ...]] = {
     "agent": ("jobs.yaml agent job", "project agent run by Kernel"),
     "chat": ("kernel_model_call", "volcengine_generate (legacy)"),
     "ocr": ("kernel_model_call", "volcengine_ocr (legacy)"),
-    "vision": ("kernel_model_call",), "asr": ("kernel_model_call (OpenAI chat audio)",), "tts": (),
+    "vision": ("kernel_model_call",), "asr": ("kernel_model_call (OpenAI chat audio)",), "tts": ("kernel_model_call (Bailian Qwen3-TTS Flash)",),
     "embedding": ("kernel_model_call",), "rerank": ("kernel_model_call (DashScope)",),
 }
 

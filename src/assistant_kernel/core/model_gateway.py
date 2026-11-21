@@ -9,6 +9,7 @@ import httpx
 from assistant_kernel.core import model_secrets, models
 from assistant_kernel.model_providers.chat import CatalogChatProvider, PromptCachePolicy
 from assistant_kernel.model_providers.qwen import QwenProvider
+from assistant_kernel.model_providers import bailian_tts
 
 PROTOCOL_TYPES = {"openai_chat": "openai_compatible", "openai_responses": "openai_responses",
                   "anthropic_messages": "anthropic_native", "gemini": "gemini_native"}
@@ -20,6 +21,8 @@ def availability(settings, route: dict) -> dict:
         capability == "chat" and protocol in PROTOCOL_TYPES) or (
         capability in {"vision", "ocr", "embedding", "asr"} and protocol == "openai_chat") or (
         capability == "rerank" and route["provider"] == "dashscope")
+    if capability == 'tts':
+        adapter = bool(bailian_tts.endpoint(route))
     configured = model_secrets.ready(settings, route["provider"])
     credential = model_secrets.credential(settings, route["provider"]) if capability != "agent" else None
     if capability != "agent":
@@ -71,6 +74,8 @@ async def _call(settings, project_id: str, purpose: str, capability: str, inputs
         except httpx.HTTPError:
             raise RuntimeError("provider connection failed") from None
         output = result.model_dump()
+    elif capability == 'tts':
+        output = await bailian_tts.synthesize(settings, project_id, route, config.api_key.get_secret_value(), inputs)
     elif capability == "rerank":
         config.models.reranker = model
         output = (await QwenProvider(config).rerank(inputs["query"], inputs["documents"], inputs.get("top_n"))).model_dump()

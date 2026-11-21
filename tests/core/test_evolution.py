@@ -50,13 +50,15 @@ async def test_evolution_review_to_followups(kernel, sim, dispatcher, fake_harne
                                                               "需求阶段先问报告周期"]})
     await settle(dispatcher)
     prompt = fake_harness.calls[-1].prompt
-    assert "PM turn (weekly review)" in prompt and "改成周报" in prompt and "行业：零售" in prompt
+    assert "PM turn (on-demand review)" in prompt and "改成周报" in prompt and "行业：零售" in prompt
     assert "Skill assistant-evolution-review" in prompt and "Skill assistant-requirements" not in prompt
     assert fake_harness.calls[-1].multi_agent_enabled
     assert fake_harness.calls[-1].max_concurrent_subagents == 3
     assert fake_harness.calls[-1].sandbox == "read-only"
     assert "Self-contained input" in prompt and "database summary has no readable file, attach the relevant original text" in prompt
-    assert "of writing domain_brief does not apply" in prompt and "evolution: reviewing the agents' own roles and skills" in prompt
+    assert "of writing domain_brief does not apply" in prompt
+    assert "assistant-capability-maintenance:" in prompt
+    assert "## evolution: reviewing the agents' own roles and skills" not in prompt  # read on demand
     assert "[] does not prove" in prompt and "config fingerprints do not keep old role texts" in prompt
     evidence = (await kernel.evolution_context("p1"))["recent_agent_runs"]
     assert any(r["run_type"] == "pm_turn" and r["config_sha256"]
@@ -186,6 +188,8 @@ async def test_operational_activity_triggers_one_review_with_concurrent_catchup(
                  "paused" if activity == "recent_failure" else "enabled",
                  sunday - timedelta(hours=1) if activity == "recent_failure" else None,
                  "failed" if activity == "recent_failure" else None))
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET settings = settings || '{\"weekly_evolution\": true}' WHERE project_id='p1'")
     assert await kernel.schedule_evolution(sunday - timedelta(seconds=1)) == []
     results = await asyncio.gather(*(kernel.schedule_evolution(sunday + timedelta(hours=20)) for _ in range(3)))
     assert sum((r for r in results), []) == ["p1"]

@@ -32,6 +32,34 @@ def test_every_template_skill_parses_and_names_its_folder():
         assert skill.name == skill.path.parent.name and skill.version and skill.load, skill.name
 
 
+@pytest.mark.parametrize("project_kind", ["kernel", "chief_of_staff", "business"])
+def test_legacy_shared_conventions_use_default_scope(tmp_path, project_kind):
+    folder = tmp_path / "vaults/kernel/knowledge/shared"
+    folder.mkdir(parents=True)
+    path = folder / "conventions.md"
+    path.write_text("Existing working agreement", encoding="utf-8")
+    vault = tmp_path / "vaults" / project_kind
+    def selected(role, stage):
+        return skills.select(vault, tmp_path, role=role, stage=stage, project_kind=project_kind).shared
+    assert [doc.body for doc in selected("pm", "build")] == ["Existing working agreement"]
+    assert not selected("pm", "requirements")
+    assert not selected("supervisor", "build")
+    assert path.read_text("utf-8") == "Existing working agreement"
+
+
+def test_shared_update_preserves_intervening_edits(tmp_path):
+    from assistant_kernel.core.vault_sync import write_shared
+    path = skills.shared_path(tmp_path, "conventions.md")
+    path.parent.mkdir(parents=True)
+    path.write_text("## Reports\nold\n## Other\nkeep\n", encoding="utf-8")
+    change = dict(file=path.name, section="Reports", before="old", content="first")
+    assert write_shared(tmp_path, change)
+    assert write_shared(tmp_path, change)
+    assert not write_shared(tmp_path, {**change, "content": "stale"})
+    assert skills.section_text(path.read_text("utf-8"), "Reports") == "first"
+    assert write_shared(tmp_path, {**change, "section": "Other", "before": "keep", "content": "second"})
+
+
 def test_sections_ignore_numbering():
     text = "# 章程\n\n## 9 背景信息存档\n\n（占位）\n\n## 10 其他\n\nx\n"
     assert skills.section_text(text, "背景信息存档") == "（占位）"
@@ -54,7 +82,8 @@ def test_each_turn_loads_matching_skills_and_shared_context(kernel_settings, pro
     requirements = load_agent(kernel_settings, "p1", "pm", stage="requirements")
     assert "Skill assistant-requirements" in requirements.skills_text
     assert "Skill assistant-implementation" not in requirements.skills_text
-    assert "assistant-history-retrieval" not in requirements.skills_text.split("## Shared background")[0]   # Codex lists it
+    assert "assistant-history-retrieval:" in requirements.skills_text.split("## Shared background")[0]  # shared explicit/native selection
+    assert "Skill assistant-history-retrieval" not in requirements.skills_text  # body remains on demand
     assert "Your working directory is `agents/pm`" in requirements.skills_text
     in_worktree = load_agent(kernel_settings, "p1", "pm", stage="requirements", native=False)
     assert "assistant-history-retrieval:" in in_worktree.skills_text          # no native discovery: Kernel lists it
@@ -96,10 +125,12 @@ async def test_approved_background_is_archived_into_background_md_once(kernel, k
 
 
 async def test_shared_update_card_then_write(kernel, sim, kernel_settings, shared):
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='p1'")
     await kernel.receive("p1", role="supervisor", text="以后开发完的服务都部署到远程主机 prod-1")
     sim.script("supervisor:consult", {
         "reply": "好的，我整理成了公共背景的修改，请在卡片上确认。", "_capabilities": ["shared_context"],
-        "propose_shared_update": {"file": "environment.md", "section": "7 部署去向", "before": "（旧）",
+        "propose_shared_update": {"file": "environment.md", "section": "7 部署去向", "before": skills.shared_section(kernel_settings.data_root, "environment.md", "7 部署去向"),
                                   "content": "- 其他项目部署到远程主机 prod-1。（用户 2026-10-16）", "reason": "用户在 Supervisor 频道说明"}})
     await sim.drain()
     item = await sim.item("p1")

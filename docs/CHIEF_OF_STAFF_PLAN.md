@@ -3,19 +3,18 @@
 ## Boundaries
 Kernel owns state, permissions, scheduling and delivery. CoS owns user-level observation and advice. Each target project
 owns its execution. CoS is an independent project with the existing PM/Supervisor and one-card/one-active-task rules.
-No new agent role, operation task kind, free agent chat or direct writes to another project.
+No new agent role, operation task kind, free agent chat, automatic forwarding or direct writes to another project.
 
 ## P0 — Identity and entry points (implemented)
 - Add database project kind chief_of_staff. Existing kinds are unchanged; a charter cannot create kernel.
 - Freeze review_profile on evolution tasks from database identity; backfill older reviews by existing project kind.
 - Create CoS through an approved charter with project_kind: chief_of_staff. Use vault-files, no outside directories,
-  and at most project_management. Cross-project reads still need their own explicit access policy.
+  and bounded routing, project_management and shared_context capabilities. Cross-project reads still need their own explicit access policy.
 - Bootstrap creates/finds PROJECT · <project-id>, #pm and #supervisor, writes routing atomically and returns channel links.
   A retry reuses channels and restores its own failed reservation to pending before activating it as ready.
 - Append the platform CoS contract to model calls for PM triage/turns and Supervisor consultations/evaluations.
 - Keep manual /evolve; exclude CoS from ordinary weekly scheduling until P1. Skip pending/failed projects.
-- Keep shared context and Kernel template-maintenance statistics operational; gate the legacy review scan by true kernel
-  identity. No private background migration or automatic all-project access.
+- Keep one Kernel-owned shared background source and inject it read-only into CoS where applicable. CoS may propose organization/user updates through the normal approval card; Kernel remains the sole writer. No private background migration or automatic all-project content access.
 
 Acceptance: legacy creation works; CoS identity survives bootstrap/retry; ordinary config cannot grant identity; manual
 review has the CoS profile; generic scheduling excludes it; Discord creation/routing is repeatable. No production deploy
@@ -38,14 +37,16 @@ ordinary projects and Kernel maintenance retain their intended behavior.
 - Pending bootstrap vaults are excluded from maintenance. Ordinary routing uses ready business/CoS public registration
   independently of Project Access. CoS portfolio content still requires authorization; its Git push is disabled by default.
 - Discord is created only through the approved bootstrap: category, #pm, #supervisor, gateway routing and links.
-- P2 one-way dispatch and P3 private-background ownership remain disabled. CoS must not claim delivery, receipts or
-  migrated private memory before those phases are implemented and accepted.
+- Confirmed CoS handoff is now implemented in source: user approval is required, target role is preserved, and PM delivery
+  enters normal target PM triage. P3 private-background ownership remains disabled.
 
-## P2 — One-way coordination
-Add leased, schema-checked single-hop requests with separate send authorization, provenance, idempotency, expiry,
-minimal context and machine status. Target PM/Supervisor decides whether to queue/decline or seek the user. No automatic
-reply loop or forwarding; no direct cross-project edits. Existing consultation routing remains a different operation.
-Acceptance: retry never duplicates work; status is traceable; busy targets keep their cursor; requests are not user orders.
+## P2 — Confirmed one-way coordination (implemented in source)
+For an explicit user request, CoS prepares one bounded handoff with a target role: PM for execution work or Supervisor for
+consultation. Kernel shows the complete handoff in the CoS card and sends only after user approval. PM delivery enters the
+target project's normal PM triage; Supervisor delivery starts a consultation. Target projects keep task ownership; the
+recipient cannot forward again. No automatic reply loop or direct cross-project edits.
+Acceptance: reject sends nothing; approval creates one target message and a target-channel link; ordinary project routing
+keeps its compatibility behavior; target roles are preserved.
 
 ## P3 — Background ownership and migration
 Keep platform environment/conventions in Kernel. Separate CoS-private facts/goals/assumptions from project-specific
@@ -116,13 +117,16 @@ and creation policy activation. Do not create disconnected channels manually bef
 
 ## Integrated corrections and release review (2026-11-17)
 - Routing methods and the new-project contract now distinguish catalog visibility, routing authority and
-  project_management. CoS prepares recommendations and may initiate approved bootstrap tasks; it cannot send handoffs.
+  project_management. CoS may make one handoff for an explicit user request and may initiate approved bootstrap tasks;
+  target projects retain execution responsibility and no forwarding follows.
 - Newly approved business/CoS projects receive daily_operations=true. Existing projects and explicit opt-outs are not
   changed. This enables bounded busy-message triage and own-job observations, not automatic weekly CoS reviews.
 - Runtime skill selection uses database project kind across PM, Supervisor, triage and agent jobs, and filters CoS
   capabilities consistently. External directory grants are rejected both before proposal and at the grant write boundary.
-- Shared assistant-operation remains 3.6.0; assistant-triage-routing is 1.3.0. Customized live skill copies still need
-  normal adoption. No production project, channel or settings are created by these source corrections.
+- Shared assistant-operation remains 3.6.0; assistant-chief-of-staff is 1.1.0, assistant-triage-routing is 1.6.0 and assistant-shared-context is 1.3.0.
+  CoS reads the single Kernel-owned background source and may propose organization/user updates only; Kernel remains the sole
+  writer. Customized live skill copies still need normal adoption. No production project, channel or settings are created by
+  these source corrections.
 
 Release blockers to resolve before promotion:
 1. Earlier dependency checks inherited the container's PYTHONPATH and saw unrelated base packages. Clearing PYTHONPATH

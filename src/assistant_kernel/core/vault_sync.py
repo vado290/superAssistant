@@ -232,14 +232,18 @@ async def _apply_profile_observations(kernel, settings) -> int:
 
 # ------------------------------------------------------------------ shared context
 
-def write_shared(data_root: Path, update: dict[str, Any]) -> None:
+def write_shared(data_root: Path, update: dict[str, Any]) -> bool:
     path = skills.shared_path(data_root, update["file"])
     text = path.read_text("utf-8") if path.is_file() else f"# {update['file']}\n"
-    if skills.section_text(text, update["section"]) != update["content"].strip():
-        # the reason is recorded in the kernel project's change stream at approval (ROUND4), not in the file
-        text = skills.replace_section(text, update["section"], update["content"])
+    current = skills.section_text(text, update["section"])
+    if current == update["content"].strip():
+        return True
+    if current != update.get("before"):
+        return False
+    text = skills.replace_section(text, update["section"], update["content"])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, "utf-8", newline="\n")
+    return True
 
 
 SHARED_TEMPLATE = Path(__file__).parent / "shared_template"
@@ -269,21 +273,29 @@ async def _apply_shared(kernel, settings) -> int:
         rows = await all_rows(c, """
             SELECT a.project_id, a.payload FROM core.task_events a
             WHERE a.kind = 'shared_update_approved'
-              AND NOT EXISTS (SELECT 1 FROM core.task_events b WHERE b.kind = 'shared_update_applied'
+              AND NOT EXISTS (SELECT 1 FROM core.task_events b WHERE b.kind IN ('shared_update_applied', 'shared_update_conflict')
                               AND b.payload->>'item_id' = a.payload->>'item_id')
             ORDER BY a.event_id""")
+    applied = 0
     for row in rows:
         update = row["payload"]
-        await asyncio.to_thread(write_shared, settings.data_root, update)
-        await asyncio.to_thread(_commit, _vault(settings, skills.SHARED_CONTEXT_HOME),
-                                [f"knowledge/shared/{update['file']}"],
-                                f"Shared background: {update['file']} · {update['section']} (approved by the user)")
         async with kernel.db.tx() as c:
+            await c.execute("SELECT pg_advisory_xact_lock(hashtext('kernel.shared_context'))")
+            done = await c.execute("""SELECT 1 FROM core.task_events WHERE kind IN
+                ('shared_update_applied','shared_update_conflict') AND payload->>'item_id'=%s""", (update["item_id"],))
+            if await done.fetchone():
+                continue
+            if not await asyncio.to_thread(write_shared, settings.data_root, update):
+                await event(c, row["project_id"], "shared_update_conflict", item_id=update["item_id"])
+                await notify(c, row["project_id"], "supervisor", i18n.t("files.shared_conflict", file=update["file"], section=update["section"]))
+                continue
+            await asyncio.to_thread(_commit, _vault(settings, skills.SHARED_CONTEXT_HOME),
+                                    [f"knowledge/shared/{update['file']}"],
+                                    f"Shared background: {update['file']} · {update['section']} (approved by the user)")
             await event(c, row["project_id"], "shared_update_applied", item_id=update["item_id"])
-            await notify(c, row["project_id"], "supervisor",
-                         i18n.t("files.shared_updated", file=update["file"],
-                                section=update["section"]))
-    return len(rows)
+            await notify(c, row["project_id"], "supervisor", i18n.t("files.shared_updated", file=update["file"], section=update["section"]))
+            applied += 1
+    return applied
 
 
 # ------------------------------------------------------------------ code delivery: closed tasks give their worktree back
@@ -453,8 +465,12 @@ async def _sync_templates(kernel, settings) -> int:
             if await all_rows(c, """SELECT 1 FROM core.runs WHERE project_id=%s
                                     AND status IN ('running','reconciling') LIMIT 1""", (project_id,)):
                 continue   # a run in progress may be reading these skills: next tick
-        result = await asyncio.to_thread(skills.sync_templates, vault, skills.project_config(vault)["capabilities"],
-                                         __version__, await kernel.project_kind(project_id))
+        project_kind = await kernel.project_kind(project_id)
+        configured = skills.project_config(vault)["capabilities"]
+        if project_kind == "chief_of_staff":
+            configured = configured | {"routing", "project_management", "shared_context"}
+        result = await asyncio.to_thread(skills.sync_templates, vault, configured,
+                                         __version__, project_kind)
         if result["installed"] or result["refreshed"]:
             changed += 1
             try:

@@ -21,7 +21,15 @@ STAGE_DOCUMENT = {stage: kind for kind, stage in DOCUMENT_STAGE.items()}
 NOTES = "working_notes"   # the PM's own running notes (ROUND3_PLAN 4.2): editable in every stage, never approved
 BRIEF = "domain_brief"    # industry research (ROUND3_PLAN 5): archived to knowledge/ when requirements are approved
 FREE_DOCUMENTS = {NOTES: None, BRIEF: {"requirements"}}   # kind → stages where it may be edited (None: every stage)
-KINDS = (*DOCUMENT_STAGE, *FREE_DOCUMENTS)
+KINDS = (*DOCUMENT_STAGE, *FREE_DOCUMENTS, "operation_report")
+
+
+def primary(stage, task=None):
+    return "operation_report" if stage == "operate" and (task or {}).get("execution_mode") == "operation" else STAGE_DOCUMENT.get(stage)
+
+
+def belongs(kind, stage, task=None):
+    return kind in editable(stage, task) and kind not in FREE_DOCUMENTS
 
 
 def free_kinds(stage: str | None) -> set[str]:
@@ -29,8 +37,10 @@ def free_kinds(stage: str | None) -> set[str]:
     return {kind for kind, stages in FREE_DOCUMENTS.items() if stages is None or stage in stages}
 
 
-def editable(stage: str | None) -> set[str]:
+def editable(stage: str | None, task=None) -> set[str]:
     """Document kinds a PM turn in `stage` may edit: that stage's document plus the free documents."""
+    if stage == "operate" and (task or {}).get("execution_mode") == "operation":
+        return {"operation_report", "task_contract", NOTES}
     return {kind for kind in (STAGE_DOCUMENT.get(stage or ""),) if kind} | free_kinds(stage)
 
 

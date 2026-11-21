@@ -492,11 +492,14 @@ async def test_model_catalog_has_no_legacy_fallback(access_setup, monkeypatch):
         await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='project-a'")
         await machine.enqueue(c, "project-a", "supervisor", "consult", {})
     run = await k.claim("catalog")
-    def forbidden(*args, **kwargs):
-        raise AssertionError("legacy catalog scan")
-    monkeypatch.setattr(common, "project_catalog", forbidden, raising=False)
+    target = k.settings.data_root / "vaults" / "project-b" / "knowledge"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "charter.md").write_text("# Charter\n## Purpose\nPublic routing purpose\n## Private strategy\nPRIVATE-STRATEGY-SENTINEL", "utf-8")
+    (target / "background.md").write_text("PRIVATE-BACKGROUND-SENTINEL", "utf-8")
     page = await common.project_catalog_for_run(k, k.settings, run)
     assert '"items": []' in page and '"policy_revision": 0' in page
+    assert "Public routing purpose" in page
+    assert "PRIVATE-STRATEGY-SENTINEL" not in page and "PRIVATE-BACKGROUND-SENTINEL" not in page
     await service.replace("project-a", 0, {"mode": "specific", "targets": ["project-b"], "read_scopes": ["catalog"]})
     assert '"project_id": "project-b"' in await common.project_catalog_for_run(k, k.settings, run)
 
@@ -510,10 +513,11 @@ def test_cos_inherits_current_operation_templates_and_preserves_custom_copy(tmp_
     vault = tmp_path / "cos"
     skills.install_templates(vault, frozenset())
     selected = skills.select(vault, tmp_path, role="pm", stage="evolution", task_kind="evolution")
-    operation = next(s for s in selected.on_demand if s.name == "assistant-operation")
+    operation = next(s for s in selected.always if s.name == "assistant-operation")
     operation_version = skills.parse(templates / 'assistant-operation' / 'SKILL.md').version
     evolution_version = skills.parse(templates / 'assistant-evolution-review' / 'SKILL.md').version
-    assert operation.version == operation_version and "Chief of Staff scope" in operation.body
+    assert operation.version == operation_version and "CoS methods" in operation.body
+    assert "In evolution only collect facts" in operation.body
     assert any(s.name == "assistant-evolution-review" and s.version == evolution_version for s in selected.always)
     skills.sync_templates(vault, frozenset(), "same-version")
     before = skills.offered(vault)["template_fingerprint"]

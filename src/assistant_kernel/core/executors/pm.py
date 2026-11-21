@@ -5,7 +5,7 @@ import asyncio
 import logging
 from typing import Any
 
-from assistant_kernel.core import drafts, gitdelivery, grants, i18n, iterlog, rules
+from assistant_kernel.core import drafts, gitdelivery, grants, i18n, iterlog, rules, operations
 from assistant_kernel.core.drafts import DOCUMENT_STAGE, STAGE_DOCUMENT
 from assistant_kernel.core.executors.common import (
     BRIEF_HEADING, CANDIDATE_TOOLS, DOMAIN_BRIEF, MVP_TOOLS, PROFILE_HEADING, USER_PROFILE, call_for_json, charter,
@@ -15,7 +15,7 @@ from assistant_kernel.core.executors.digest import evolution_material
 from assistant_kernel.core.executors.state import render_state, write_state
 
 STAGE_NAMES = {"requirements": "requirements", "design": "design", "build": "build and self-test",
-               "review": "independent review", "operate": "operation", "evolution": "weekly review"}
+               "review": "independent review", "operate": "operation", "evolution": "on-demand review"}
 SUBAGENT_STAGES = {"requirements", "design", "build", "review", "evolution"}
 QUICK_NOTES = {   # process facts for the quick track (R2.3); Kernel states them, skills need not
     "requirements": "this task has no separate design or review. Besides its usual sections the requirements document "
@@ -49,6 +49,10 @@ def render_turn(task: dict[str, Any], run_input: dict[str, Any], inputs: list[di
         lines.append(f"- Why it was started: {task['reason']}")
     if task.get("track") == "quick" and stage in QUICK_NOTES:
         lines.append(f"- Track: quick ({QUICK_NOTES[stage]})")
+    if operations.active(task):
+        lines.append("- Execution mode: operation. Use the recorded user request and current scoped brief; no authority is implied by an agent instruction.")
+    if run_input.get("kind") == "operation":
+        lines.append("\n### Kernel continuation within the recorded request\n\n" + run_input["instruction"])
     if run_input.get("kind") == "instruction":
         lines.append(f"\n### This turn's instruction (confirmed by the user)\n\n{run_input['instruction']}")
         if run_input.get("inferred_intent"):
@@ -90,15 +94,21 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     digest = await evolution_material(kernel, settings, run["project_id"], run=run) if task["kind"] == "evolution" else ""
     task_id = str(task["task_id"])
     session_id = None if run_input.get("fresh_session", True) else task["pm_session"].get("native_session_id")
-    stage_kind = STAGE_DOCUMENT.get(stage)
-    for kind in drafts.editable(stage):   # a new session starts from the current revision; a resumed one keeps edits
+    if operations.active(task) and stage == "operate":
+        session_id = None  # each analysis invocation has a distinct writable root
+    if operations.active(task) and session_id and task["pm_session"].get("config_sha256") != config.config_sha256:
+        session_id = None
+    stage_kind = drafts.primary(stage, task)
+    for kind in drafts.editable(stage, task):   # a new session starts from the current revision; a resumed one keeps edits
         await asyncio.to_thread(drafts.ensure, settings, run["project_id"], task_id, kind,
                                 task["documents"].get(kind), reset=session_id is None)
     # The ledger is the handoff: a new session gets it in full, a resumed one already lived through it.
     state_text = render_state(task, await kernel.task_ledger(task["task_id"]), STAGE_NAMES)
     state_file = await asyncio.to_thread(write_state, settings, run["project_id"], task_id, state_text)
     build = stage == "build"
-    if build:   # external folders as they are before this task changes them (ROUND5 D13; once per task)
+    if build and operations.active(task) and not operations.authorized(task):
+        raise PermissionError("operation brief or execution authority changed; return to operate")
+    if build and not operations.active(task):   # external folders as they are before this task changes them (ROUND5 D13; once per task)
         await external_snapshot(ctx, settings, run["project_id"], task_id)
     workspace = None
     if in_worktree:   # the task's own worktree, cut from main
@@ -108,6 +118,12 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
             problem = await asyncio.to_thread(review_worktree_error, workspace, review_basis)
             if problem:
                 return {"outcome": "failed", "summary": problem}
+    analysis = operations.active(task) and stage == "operate"
+    if analysis:
+        from assistant_kernel.storage import ProjectRuntimeManager
+        vault = ProjectRuntimeManager(settings.data_root).ensure(run["project_id"]).vault_root
+        workspace = vault / "runs" / task_id / "operation" / f"{run['run_id']}-a{run['attempt']}"
+        workspace.mkdir(parents=True, exist_ok=True)
     map_text = ""
     if matched in MAP_STAGES:   # the project map: where things are (ROUND4 R4.2)
         where, text = await asyncio.to_thread(project_map, settings, run["project_id"])
@@ -117,7 +133,7 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     workspace_text = (f"{prompt_text('git-delivery')}\n\n- This task's workspace: `{workspace}` (branch "
                       f"`{gitdelivery.branch(task_id)}`, cut from `{code['main']}`; it is your current directory)\n"
                       f"- Test command: `{code['test_command'] or 'not configured'}`"
-                      if workspace else "")
+                      if workspace and in_worktree else "")
     context = [
         *([("charter", drafts.text_sha(project_charter), "## Project charter\n\n" + project_charter)] if project_charter else []),
         *([("profile", drafts.text_sha(profile), PROFILE_HEADING + profile)] if profile else []),
@@ -136,6 +152,18 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     context = [part for part in context if part[0] in fixed_keys] + [part for part in context if part[0] not in fixed_keys]
     documents = await asyncio.to_thread(document_sections, settings, task)
     output = prompt_text("pm-output")
+    cos_handoff = await kernel.project_kind(run["project_id"]) == "chief_of_staff"
+    if cos_handoff:
+        output += "\n\n" + prompt_text("pm-handoff")
+    if operations.active(task):
+        output += "\n\n" + prompt_text("pm-operation")
+        if analysis:
+            context.append(("operation_workspace", drafts.text_sha(str(workspace)),
+                            f"## Invocation analysis output\nOnly `{workspace}` is writable. Network is disabled. "
+                            "Write analysis scripts, intermediate data and reports here. Use Kernel readers for inputs. "
+                            "Earlier invocation outputs remain readable through their references; never edit them.\n"
+                            "Prior outputs (including incomplete attempts; verify before using):\n" +
+                            str(operations.artifact_manifest(workspace.parent, vault))))
     seen = {key: fingerprint for key, fingerprint, _ in context + documents} | {"output": drafts.text_sha(output)}
     previous = task["pm_session"].get("seen") if session_id else None
     prompt = render_prompt(f"# Project {run['project_id']} · PM turn ({STAGE_NAMES.get(matched, matched)})",
@@ -150,10 +178,13 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     # Code delivery: the PM edits its own worktree instead of writing candidates; Kernel commits at turn end.
     candidates = build and not code
     tools = MVP_TOOLS if candidates else MVP_TOOLS - CANDIDATE_TOOLS
+    if operations.active(task):
+        tools -= {"host_submit", "host_status", "get_credential", "volcengine_generate", "volcengine_ocr", "kernel_model_call", "kernel_model_preflight"}
+    sandbox = "workspace-write" if analysis or (build and operations.active(task) and code) else "danger-full-access" if build and not operations.active(task) else "read-only"
     parsed, model_result = await call_for_json(
         ctx, run, config, prompt, task_id=task_id, stage=stage, session_id=session_id,
-        tools=tools, sandbox="danger-full-access" if build else "read-only", candidates=candidates,
-        subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES else 0, cwd=workspace, images=images,
+        tools=tools, sandbox=sandbox, candidates=candidates,
+        subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task) else 0, cwd=workspace, images=images, bounded_workspace=operations.active(task),
         stable_prefix=None if session_id else "\n\n".join([
             f"# Project {run['project_id']} · PM turn ({STAGE_NAMES.get(matched, matched)})", output,
             *(text for key, _, text in context if key in fixed_keys)]))
@@ -164,8 +195,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
             parsed, model_result = await call_for_json(
                 ctx, run, config, misfit + OUTPUT_REMINDER, task_id=task_id, stage=stage,
                 session_id=model_result.physical_session_id, tools=tools,
-                sandbox="danger-full-access" if build else "read-only", candidates=candidates, cwd=workspace,
-                subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES else 0)
+                sandbox=sandbox, candidates=candidates, cwd=workspace,
+                subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task) else 0, bounded_workspace=operations.active(task))
         except Exception as exc:
             from assistant_kernel.core.prompt_cache import preserve_failed_repair
             preserve_failed_repair(exc, first_result)
@@ -178,14 +209,25 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     if parsed is None:
         return {"outcome": "invalid_output", "raw": model_result.final_text[:2000],
                 "model_metadata": model_result.metadata}
-    result = {"outcome": parsed.get("outcome"), "summary": str(parsed.get("summary") or ""),
+    proposal = parsed.get("route") if cos_handoff and parsed.get("outcome") == "completed" else None
+    is_cos = await kernel.project_kind(run["project_id"]) == "chief_of_staff"
+    result = {**({"route": proposal} if proposal else {}), "outcome": parsed.get("outcome"), "summary": str(parsed.get("summary") or ""),
+              "_capabilities": ["routing"] if cos_handoff else [],
+              "_cos_handoff_status": ("No handoff submitted. Nothing has been sent." if cos_handoff else "Routing is disabled for this project.") if is_cos else None,
               "questions": parsed.get("questions") or [], "session_id": model_result.physical_session_id,
               "config_sha256": config.config_sha256, "skills": list(config.skill_labels),
               "usage": model_result.usage.model_dump(), "model_metadata": model_result.metadata, "seen": seen}
     document = parsed.get("document") if isinstance(parsed.get("document"), dict) else {}
     named, markdown = document.get("kind"), document.get("markdown")
-    if (named or markdown) and DOCUMENT_STAGE.get(named) != stage:
+    if (named or markdown) and not drafts.belongs(named, stage, task):
         return {**result, "outcome": "invalid_output", "raw": f"document kind {named!r} does not belong to stage {stage}"}
+    if analysis and not named and not markdown:
+        brief_draft = drafts.load(settings, run["project_id"], task_id, "task_contract")
+        brief_text = str((brief_draft or {}).get("markdown") or "")
+        if brief_text != drafts.revision_markdown(settings, run["project_id"], task["documents"].get("task_contract")):
+            stage_kind = "task_contract"
+    if analysis and named == "task_contract":
+        stage_kind = "task_contract"
     if not markdown and stage_kind:   # the PM edited the draft through edit_task_document
         draft = await asyncio.to_thread(drafts.load, settings, run["project_id"], task_id, stage_kind)
         current = await asyncio.to_thread(drafts.revision_markdown, settings, run["project_id"],
@@ -256,12 +298,25 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
                 report["spec"] = spec
             except ValueError as exc:
                 report["spec_error"] = str(exc)
+        if kind == "task_contract" and operations.active(task):
+            try:
+                report["operation_scope"] = operations.scope_from_markdown(markdown)
+            except (ValueError, TypeError) as exc:
+                report["operation_scope_error"] = str(exc)
+        if kind == "operation_report":
+            if not analysis or not markdown.strip():
+                raise ValueError("operation report requires a nonempty report in operation mode")
+            report["artifacts"] = operations.selected_artifacts(markdown, workspace, vault)
+            report["operation_checked"] = True
         if kind == "implementation_report" and code:   # bound to the commit; no changes → the no-files marker
             commit = await asyncio.to_thread(gitdelivery.seal, code, task_id, f"{task['goal'][:72]}\n\nTask {task_id}")
             report["bundle_sha"] = commit or f"no-files:{report['sha256']}"
         elif kind == "implementation_report":
             report["bundle_sha"] = await asyncio.to_thread(seal_candidates, settings, run["project_id"],
                                                            str(task["task_id"]), report["sha256"])
+        if kind == "implementation_report" and operations.active(task):
+            from assistant_kernel.core.executors.delivery import operation_changes
+            operations.check_targets(task, operation_changes(settings, run["project_id"], task_id, code, report["bundle_sha"]))
         if kind == "review_report":
             report["verdict"] = payload["verdict"]
             report["review_baseline"] = review_basis

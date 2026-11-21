@@ -1,10 +1,13 @@
 ---
 name: assistant-shared-context
-description: Maintain kernel's shared background (organisation and user, technical environment, working conventions) — recognise what is shared and put it on an update card for the user to approve; never write keys.
+description: Maintain Kernel's single shared background source (organisation and user, technical environment, working conventions) — read it everywhere, propose bounded updates for user approval, and never write keys.
 metadata:
-  version: "1.2.0"
-  load: {roles: [pm, supervisor], capabilities: [shared_context]}
+  version: "1.5.0"
+  load: {roles: [pm, supervisor], capabilities: [shared_context], project_kinds: [chief_of_staff]}
   changelog:
+    - "1.5.0 2026-11-20 Clarify ownership and revision of durable project context"
+    - "1.4.0 2026-11-20 Assign maintenance of all shared sections to Chief of Staff"
+    - "1.3.0 2026-11-18 Keep one Kernel-owned source; Chief of Staff reads all shared files and proposes organization/user updates, while Kernel remains the sole writer"
     - "1.2.0 2026-10-23 Written in English, the skills' source language; the shared marker is recognised in every supported language (ROUND6, 0.46.0)"
     - "1.1.0 2026-10-19 Background facts other projects marked as shared are listed by Kernel as candidates; adopted ones are proposed section by section (memory improvement, 0.45.5)"
     - "1.0.0 2026-10-16 First version: shared facts every agent uses need someone to maintain them, and every change needs the user's confirmation"
@@ -33,6 +36,12 @@ approval.
   they are stored and what they are called. When a user's message contains such things, do not copy them, and remind the
   user they should not appear in chat.
 
+## Ownership and scope
+- Kernel stores the only copy under `knowledge/shared/` and is the only writer after the user approves the card.
+- Every project reads the injected shared background when its load rules apply; this is read-only context, not project-content access.
+- Only the Chief of Staff Supervisor proposes section updates across all three files. Other projects can recommend a change to the user for CoS review.
+- CoS private notes and project archives never become shared automatically, and shared files never become a second user-profile archive.
+
 ## Proposing an update (propose_shared_update)
 1. Decide which file and section it belongs to; read the current content first to avoid duplicates or conflicts.
 2. Write the section's **complete new content** (Kernel replaces the whole section with it), each fact ending with its
@@ -43,14 +52,12 @@ approval.
 5. One section per update; when several need changing, propose them one at a time so the user can confirm each.
 
 ## Where the information comes from
-- the user tells kernel directly;
-- handoff notes routed from other projects;
-- facts in other projects' background archives marked as shared (a line starting with `Shared:` — or `公共：`, `共有：`,
-  `Gemeinsam:`, `Compartido:` in the other supported languages): Kernel lists those the shared background does not hold
-  yet as candidates in kernel's weekly review material and the Supervisor's consultation prompt; when the user says which
-  to adopt, propose them section by section with propose_shared_update — never several sections at once;
-- technical facts can be verified with the read-only tools (for example looking at containers or folders).
+- facts the user explicitly supplies to CoS;
+- authorized handoff notes and observations from permitted Project Access views. Ask for confirmation when a project-specific fact might apply more widely.
 
 ## Regular checks
 In reviews, check entries not verified for more than 90 days: verify and re-date those you can verify with tools; list
 the others for the user to confirm.
+
+## Maintaining project context
+Use the current section supplied by Kernel when finalizing a replacement. Preserve applicable exceptions, cite the source and confirmation date, and state the scope. After a conflict, prepare a fresh proposal using the latest section.

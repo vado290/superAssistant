@@ -9,6 +9,7 @@ A failure raises, so the Kernel retries up to the job's `retries` and then alert
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import time
@@ -92,6 +93,20 @@ def load_product_agent(settings, project_id: str, name: str, project_kind: str =
                           "config_sha256": skill_rules.digest(files + selection.files)})
 
 
+def parse_agent_result(text: str) -> dict[str, str]:
+    """Require an explicit business outcome before publishing any model output."""
+    try:
+        value = json.loads(text)
+    except ValueError as exc:
+        raise JobFailed("expected a structured product outcome") from exc
+    if isinstance(value, dict):
+        outcome = value.get('outcome')
+        keys = ('summary',) if outcome == 'completed' else ('question', 'progress') if outcome == 'needs_pm' else ()
+        if keys and all(isinstance(value.get(k), str) and value[k].strip() for k in keys):
+            return {'outcome': outcome, **{k: value[k].strip() for k in keys}}
+    raise JobFailed("product outcome lacks its report or handoff details")
+
+
 async def run_agent(run: dict[str, Any], ctx, vault: Path, job: dict[str, Any], log: Path) -> dict[str, Any]:
     settings = ctx.services["settings"]
     name = job["entry"].split("/", 1)[1]
@@ -102,8 +117,10 @@ async def run_agent(run: dict[str, Any], ctx, vault: Path, job: dict[str, Any], 
     stable_sections = [f"# Project {run['project_id']} · scheduled job {job['id']} (agent {name})",
                        "## Your role\n\n" + config.role_text,
                        *([config.skills_text] if config.skills_text else []),
-                       "## Output\n\nYou can only read, not change project files. When done, your last message is the result written "
-                       "for the user (concise, conclusion first) — no JSON."]
+                       '''## Output\n\nRead-only. Return exactly one JSON object. For a finished report use
+{"outcome":"completed","summary":"the complete user-facing report"}. If missing facts or a decision prevent completion use
+{"outcome":"needs_pm","question":"the specific decision needed","progress":"what you checked, intermediate references, and delivery status"}.
+Write values in the user's language. Keep secrets out of questions and progress. The PM takes over blocked runs.''' ]
     stable = "\n\n".join(stable_sections)
     prompt = "\n\n".join([stable,
         *(["## Project charter\n\n" + project_charter] if project_charter else []),
@@ -114,7 +131,7 @@ async def run_agent(run: dict[str, Any], ctx, vault: Path, job: dict[str, Any], 
     log.write_text(text, "utf-8")
     if not text:
         raise JobFailed("the agent gave no result")
-    return {"summary": text, "log": str(log.relative_to(vault)), "usage": result.usage.model_dump(),
+    return {**parse_agent_result(text), "log": str(log.relative_to(vault)), "usage": result.usage.model_dump(),
             "model_metadata": result.metadata}
 
 

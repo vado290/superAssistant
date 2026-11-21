@@ -2,9 +2,10 @@
 name: assistant-credentials
 description: How to look up, ask the user for, name and use project credentials (logins, API keys) — look before you ask, store them in the project's credential store, never write them into any document.
 metadata:
-  version: "1.2.0"
+  version: "1.3.0"
   load: {roles: [pm, supervisor], on_demand: true}
   changelog:
+    - "1.3.0 2026-11-18 Keep Supervisor and operation credential inspection metadata-only"
     - "1.2.0 2026-11-16 Model vendor keys are not project credentials: they are asked with model_setup and kept by Kernel (assistant-model-routing)"
     - "1.1.0 2026-10-23 Written in English, the skills' source language; what the user reads follows the user's language (ROUND6, 0.46.0)"
     - "1.0.1 2026-10-20 Clarified how credentials reach jobs.yaml jobs; no longer promises automatic environment injection from product.yaml"
@@ -21,7 +22,9 @@ came from.
 ## Look before you ask
 1. When you need to log in to a site or call an outside service, first check with `list_credentials` whether a matching
    key exists (it lists descriptions only, never values).
-2. If it does: get the value with `get_credential(key)` and use it.
+2. If it does: only an authorized execution role with the value-reading tool offered may retrieve and use it.
+   Never call `get_credential` from Supervisor, triage or bounded operation; metadata inspection does not authorize login.
+   When the tool is not offered, preserve the key reference and use the standard approved execution flow.
 3. If not: output needs_input this turn and mark that question with `credential` (key, service, purpose), for example
    `{"id": "q1", "text": "Please give the Binance API key and secret (read-only permission is enough)", "credential":
    {"key": "binance_api", "service": "Binance API", "purpose": "read market data and positions"}}` — written in the

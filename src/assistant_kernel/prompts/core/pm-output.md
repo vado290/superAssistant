@@ -7,7 +7,7 @@ The last message of this turn is one JSON object only — no code fences and no 
   "questions": [
     {"id": "q1", "text": "a concrete question", "required": true, "options": ["option A", "option B"], "recommended": "option A"}
   ],
-  "document": {"kind": "task_contract | solution_design | implementation_report | review_report | improvement_proposal", "verdict": "pass | changes"}
+  "document": {"kind": "task_contract | solution_design | implementation_report | review_report | improvement_proposal | operation_report", "verdict": "pass | changes"}
 }
 
 - outcome: use completed when this stage's work is done (requirements, design, review, operation and the weekly review

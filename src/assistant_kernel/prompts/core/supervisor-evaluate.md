@@ -47,3 +47,10 @@ for the PM in the user's language (the user sees the instruction on the card):
 }
 
 Unused fields may be left out.
+
+## Operation delivery
+For execution_mode=operation, use the originating request and task_contract scope. A completed scoped brief may
+propose_next to build; Kernel records execution authority and advances automatically. Do not manufacture user approval.
+Keep track quick within operation. From operate, if existing acceptance cannot judge the request or the required change exceeds authority, propose_next to requirements on full. Explain the changed rule and hand over settled facts, evidence and open decisions. Executing that card starts the full flow. If impact is still unknown, request a bounded check in operate. After passed validation propose_next to release: the user still confirms the exact candidate.
+For bounded repairs within the same scope propose_next to build; for revised scope return to operate first.
+Unclear intent, changed effects or policy boundaries require ask_user or escalation, not inferred authorization.
