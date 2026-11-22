@@ -369,6 +369,31 @@ def test_runtime_skill_selection_checks_identity_and_effective_capabilities(kern
         assert not any(label.startswith("assistant-kernel-maintenance@") for label in cos.skill_labels)
 
 
+@pytest.mark.parametrize("entry", ["supervisor", "pm"])
+async def test_cos_handoff_requires_configured_routing_before_card(kernel, entry):
+    from assistant_kernel.core.kernel import Kernel
+
+    # Exercise the normal PM triage entry as well as the Supervisor consultation.
+    kernel = Kernel(kernel.settings, triage=True)
+    project = kernel.settings.data_root / "vaults" / "p1"
+    project.mkdir(parents=True)
+    (project / "project.yaml").write_text("project_id: p1\ncapabilities: [project_management]\n", "utf-8")
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='p1'")
+    await kernel.receive("p1", role=entry, text="请发给 p2", user_id="u1")
+    run = await kernel.claim("cos-handoff-disabled")
+    assert run["run_type"] == ("triage" if entry == "pm" else "supervisor")
+    await kernel.complete(run, {
+        "decision": "route", "reply": "请确认发送", "_capabilities": ["routing"],
+        "route": {"project_id": "p2", "target_role": "pm", "handoff": "请提供首轮评估"},
+    })
+    assert await kernel.card("p1") is None
+    async with kernel.db.tx() as c:
+        assert await one(c, "SELECT 1 FROM core.messages WHERE project_id='p2' AND direction='inbound'") is None
+        assert await one(c, """SELECT 1 FROM core.messages WHERE project_id='p1' AND direction='outbound'
+            AND role=%s AND body->>'text' LIKE 'Not submitted for approval.%%'""", (entry,))
+
+
 async def test_cos_handoff_waits_for_approval_and_enters_target_pm(kernel):
     """CoS prepares a visible handoff; approval is the only point that writes to the target project."""
     project = kernel.settings.data_root / "vaults" / "p1"
@@ -439,3 +464,43 @@ async def test_handoff_recipient_cannot_forward_again(kernel):
         rows = await (await c.execute(
             "SELECT project_id, direction FROM core.messages WHERE body->>'handoff_from' IS NOT NULL ORDER BY created_at")).fetchall()
     assert len(rows) == 1
+
+
+@pytest.mark.parametrize('mode', ['disabled', 'enabled', 'revoked'])
+async def test_pm_closeout_handoff_uses_live_config(kernel, sim, mode):
+    from assistant_kernel.core.cards import StaleItem
+    from .sim import pm, report
+    from .test_scenarios import execute_next
+
+    project = kernel.settings.data_root / 'vaults' / 'p1'
+    project.mkdir(parents=True)
+    config = project / 'project.yaml'
+    disabled = 'project_id: p1\ncapabilities: [project_management]\n'
+    config.write_text(disabled if mode == 'disabled' else disabled.replace('[project_management]', '[project_management, routing]'), 'utf-8')
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.projects SET kind='chief_of_staff' WHERE project_id='p1'")
+    quote = '请把大纲发给 p2 的 PM'
+    task_id = (await kernel.receive('p1', role='pm', text=quote, user_id='u1'))['task_id']
+    await execute_next(kernel, sim, task_id, 'requirements')
+    route = {'request_quote': quote, 'project_id': 'p2', 'target_role': 'pm', 'reason': '请目标项目核实', 'handoff': '只核实可行性，先给大纲。'}
+    sim.script('pm_turn', pm('completed', report=report('task_contract', 'r1'), route=route))
+    await sim.step()
+    items = [i for i in ((await kernel.card('p1')) or {}).get('items', []) if i['content'].get('decision') == 'handoff']
+    sql = "SELECT body FROM core.messages WHERE project_id='p2' AND direction='inbound'"
+    async with kernel.db.tx() as c:
+        assert await one(c, sql) is None
+    if mode == 'disabled':
+        assert not items
+        return
+    item, = items
+    if mode == 'revoked':
+        config.write_text(disabled, 'utf-8')
+    result = await kernel.act('p1', item['item_id'], 'approve', user_id='u1')
+    assert result['handoff'] == ('permission_lost' if mode == 'revoked' else 'sent')
+    if mode == 'revoked':
+        assert 'Not sent' in await kernel.card_item_status(pid='p1', item_id=item['item_id'])
+    with pytest.raises(StaleItem):
+        await kernel.act('p1', item['item_id'], 'approve', user_id='u1')
+    async with kernel.db.tx() as c:
+        rows = await (await c.execute(sql)).fetchall()
+    assert [r['body']['text'] for r in rows] == ([route['handoff']] if mode == 'enabled' else [])

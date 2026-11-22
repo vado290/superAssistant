@@ -267,7 +267,8 @@ class Kernel:
             result = await machine.on_action(c, project_id, item_id, action, values or {},
                                              source_message_id=record["message_id"], settings=self.settings)
             return {"action": action, "task_id": str(result["task_id"]) if result.get("task_id") else None,
-                    **({"access_status": result["access_status"]} if "access_status" in result else {})}
+                    **({"access_status": result["access_status"]} if "access_status" in result else {}),
+                    **({"handoff": result["handoff"]} if "handoff" in result else {})}
 
     SECRET_NOTES = ("(saved as project credential ", "(model setup: ")
 
@@ -317,8 +318,11 @@ class Kernel:
         """Resolve a retired card from recorded facts, without guessing its outcome."""
         from assistant_kernel.core.i18n import t
         async with self.db.tx() as c:
-            action = await one(c, """SELECT payload FROM core.task_events WHERE project_id=%s
-                AND kind='card_action' AND payload->>'item_id'=%s ORDER BY created_at DESC LIMIT 1""", (pid, item_id))
+            action = await one(c, """SELECT kind, payload FROM core.task_events WHERE project_id=%s
+                AND kind IN ('card_action','handoff_permission_lost') AND payload->>'item_id'=%s
+                ORDER BY event_id DESC LIMIT 1""", (pid, item_id))
+            if action and action['kind'] == 'handoff_permission_lost':
+                return t('mx.handoff_permission_lost')
             if action:
                 return t("card.history_status", status=t("done." + action["payload"]["action"]))
             replacement = await one(c, """SELECT 1 FROM core.task_events WHERE project_id=%s

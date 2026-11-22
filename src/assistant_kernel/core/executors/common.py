@@ -78,7 +78,7 @@ def load_agent(settings, project_id: str, role: str, *, stage: str | None = None
     if project_kind == "chief_of_staff":
         # Identity grants the CoS its platform-bounded coordination and shared-background proposal methods.
         # It still has no target-project write, runtime or directory capability.
-        capabilities = (capabilities - {"kernel_maintenance"}) | {"routing", "project_management", "shared_context"}
+        capabilities = (capabilities - {"kernel_maintenance"}) | {"project_management", "shared_context"}
     selection = skill_rules.select(vault, settings.data_root, role=role, stage=stage, purpose=purpose,
                                    capabilities=capabilities, task_kind=task_kind, project_kind=project_kind)
     # Explicit index and native discovery share the same selected collection.

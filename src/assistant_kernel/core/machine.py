@@ -431,7 +431,7 @@ async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=
     if run["run_type"] == "supervisor" and run["purpose"] == "observe":
         return await _observe_result(c, run, result)
     if run["run_type"] == "triage":
-        return await _triage_result(c, run, result)
+        return await _triage_result(c, run, result, settings=settings)
     if run["run_type"] == "job":
         return await _job_result(c, run, result)
     task = await load_task(c, run["task_id"])
@@ -442,13 +442,13 @@ async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=
         return
     handler = {"pm_turn": _pm_result, "supervisor": _supervisor_result, "validation": _validation_result,
                "publish": _publish_result, "bootstrap": _bootstrap_result}[run["run_type"]]
-    if run["run_type"] == "publish":
+    if run["run_type"] in ("publish", "pm_turn"):
         await handler(c, task, run, result, settings=settings)
     else:
         await handler(c, task, run, result)
 
 
-async def _pm_result(c, task, run, result) -> None:
+async def _pm_result(c, task, run, result, *, settings=None) -> None:
     outcome = result.get("outcome")
     docs = dict(task["documents"])
     report = result.get("report")
@@ -482,7 +482,8 @@ async def _pm_result(c, task, run, result) -> None:
                             (task["task_id"], run["project_id"], quote))
         if not quote or not message or message["body"].get("handoff_from") or route.get("requires_images"):
             raise InvalidResult("handoff needs an explicit local text request")
-        await _queue_handoff(c, run, message, route, summary)
+        if not await _queue_handoff(c, run, message, route, summary, settings=settings):
+            summary = t("mx.handoff_disabled")
     final_product_report = (str(task.get('source_ref') or '').startswith('product-run:') and
                             operations.active(task) and outcome == 'completed' and report and
                             report.get('kind') == 'operation_report')
@@ -851,12 +852,13 @@ async def _consult_result(c, run, result, *, settings=None) -> None:
     message = await one(c, "SELECT * FROM core.messages WHERE message_id=%s", (run["input"]["message_id"],))
     chat = {"channel": message["channel"], "chat_id": message["chat_id"], "user_id": message["user_id"]}
     link = {}
-    if isinstance(result.get("route"), dict) and "routing" in (result.get("_capabilities") or ()) and not message["body"].get("handoff_from"):
+    if isinstance(result.get("route"), dict) and not message["body"].get("handoff_from"):
         if message["body"].get("images") or (result["route"].get("requires_images") and result.get("_input_images")):
             result = {**result, "reply": t("gw.image_route")}
         elif await _is_chief_of_staff(c, run["project_id"]):
-            await _queue_handoff(c, run, message, result["route"], result["reply"])
-        else:
+            if not await _queue_handoff(c, run, message, result["route"], result["reply"], settings=settings):
+                result = {**result, "reply": t("mx.handoff_disabled")}
+        elif "routing" in (result.get("_capabilities") or ()):
             link = {"link_message": str(await _route(c, run["project_id"], message, result["route"]))}
     await notify(c, run["project_id"], "supervisor", result["reply"], chat=chat, **link)
     await _record_profile(c, run, message, result.get("profile_observations"))
@@ -972,7 +974,7 @@ async def _task_from_message(c, project_id: str, message: dict[str, Any], *, goa
     return task
 
 
-async def _triage_result(c, run, result) -> None:
+async def _triage_result(c, run, result, *, settings=None) -> None:
     """chat → reply; start_task → a task from the message; route → hand over to another project (R2.1/R2.2)."""
     project_id, decision = run["project_id"], result.get("decision")
     message = await one(c, "SELECT * FROM core.messages WHERE message_id=%s", (run["input"]["message_id"],))
@@ -1025,12 +1027,14 @@ async def _triage_result(c, run, result) -> None:
             await notify(c, project_id, "pm", reply or t("mx.handoff_no_forward"), chat=chat)
             await event(c, project_id, "triaged", decision="handoff_not_forwarded", message_id=message["message_id"])
             return
-        if "routing" not in (result.get("_capabilities") or ()) or not isinstance(result.get("route"), dict):
+        is_cos = await _is_chief_of_staff(c, project_id)
+        if not isinstance(result.get("route"), dict) or (not is_cos and "routing" not in (result.get("_capabilities") or ())):
             raise InvalidResult("route needs the routing capability and a route object")
         if message["body"].get("images") or (result["route"].get("requires_images") and result.get("_input_images")):
             await notify(c, project_id, "pm", t("gw.image_route"), chat=chat)
-        elif await _is_chief_of_staff(c, project_id):
-            await _queue_handoff(c, run, message, result["route"], reply or t("mx.routed"))
+        elif is_cos:
+            if not await _queue_handoff(c, run, message, result["route"], reply or t("mx.routed"), settings=settings):
+                reply = t("mx.handoff_disabled")
             await notify(c, project_id, "pm", reply or t("mx.handoff_review"), chat=chat)
         else:
             handoff = await _route(c, project_id, message, result["route"])
@@ -1108,8 +1112,15 @@ async def _route_target(c, source: str, route: dict[str, Any]) -> tuple[str, str
     return target, target_role, handoff
 
 
-async def _queue_handoff(c, run, message: dict[str, Any], route: dict[str, Any], reply: str) -> None:
-    """Show a Chief of Staff handoff for approval; no target message is written yet."""
+async def _can_submit_handoff(c, project_id, settings) -> bool:
+    from assistant_kernel.core.executors.common import capabilities
+    return bool(settings and await _is_chief_of_staff(c, project_id) and "routing" in capabilities(settings, project_id))
+
+
+async def _queue_handoff(c, run, message: dict[str, Any], route: dict[str, Any], reply: str, *, settings) -> bool:
+    """Return whether the source has an actionable handoff approval."""
+    if not await _can_submit_handoff(c, run["project_id"], settings):
+        return False
     if message["body"].get("images"):
         raise InvalidResult("image requests must be resent in the destination channel")
     target, target_role, handoff = await _route_target(c, run["project_id"], route)
@@ -1121,7 +1132,7 @@ async def _queue_handoff(c, run, message: dict[str, Any], route: dict[str, Any],
         if (content.get("decision") == "handoff" and data.get("source_message_id") == source_id
                 and data.get("project_id") == target):
             if (data.get("target_role"), data.get("reason"), data.get("handoff")) == (target_role, str(route.get("reason") or reply).strip(), handoff):
-                return
+                return True
             await cards.take_item(c, run["project_id"], item["item_id"])
     await cards.add_item(c, run["project_id"], cards.new_item(
         target_kind="consultation", target_id=str(run["run_id"]), kind="decision", origin="supervisor",
@@ -1130,6 +1141,7 @@ async def _queue_handoff(c, run, message: dict[str, Any], route: dict[str, Any],
                  "data": {"project_id": target, "target_role": target_role, "handoff": handoff,
                           "reason": str(route.get("reason") or reply).strip(),
                           "source_message_id": source_id, "reply": reply}}))
+    return True
 
 
 async def _route(c, source: str, message: dict[str, Any], route: dict[str, Any], *, approved=False):
@@ -1699,10 +1711,10 @@ async def _consultation_action(c, project_id, item, action, source_message_id, *
         source_message = await one(c, "SELECT * FROM core.messages WHERE message_id=%s", (data.get("source_message_id"),))
         if not source_message or source_message["project_id"] != project_id:
             raise cards.StaleItem("the original Chief of Staff request is missing")
-        from assistant_kernel.core.executors.common import capabilities
-        if not settings or not await _is_chief_of_staff(c, project_id) or "routing" not in capabilities(settings, project_id):
+        if not await _can_submit_handoff(c, project_id, settings):
             await notify(c, project_id, "supervisor", t("mx.handoff_permission_lost"))
-            return {}
+            await event(c, project_id, "handoff_permission_lost", item_id=item["item_id"])
+            return {"handoff": "permission_lost"}
         delivered = await one(c, """SELECT 1 FROM core.messages WHERE project_id=%s AND direction='inbound'
             AND body->>'handoff_from'=%s AND body->>'source_message_id'=%s LIMIT 1""",
                               (data["project_id"], project_id, data["source_message_id"]))

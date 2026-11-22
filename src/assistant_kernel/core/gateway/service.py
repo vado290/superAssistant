@@ -163,6 +163,8 @@ class GatewayService:
         await self.sync_cards(project_id)
         if result.get("access_status") in {"expired", "stale"}:
             return Reply(t("access.not_approved", status=result["access_status"]))
+        if result.get("handoff") == "permission_lost":
+            return Reply(t("mx.handoff_permission_lost"))
         return Reply(render.done_reply(action))
 
     # ------------------------------------------------------------ outbound

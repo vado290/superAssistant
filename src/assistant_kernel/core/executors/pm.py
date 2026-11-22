@@ -8,7 +8,7 @@ from typing import Any
 from assistant_kernel.core import drafts, gitdelivery, grants, i18n, iterlog, rules, operations
 from assistant_kernel.core.drafts import DOCUMENT_STAGE, STAGE_DOCUMENT
 from assistant_kernel.core.executors.common import (
-    BRIEF_HEADING, CANDIDATE_TOOLS, DOMAIN_BRIEF, MVP_TOOLS, PROFILE_HEADING, USER_PROFILE, call_for_json, charter,
+    BRIEF_HEADING, CANDIDATE_TOOLS, DOMAIN_BRIEF, MVP_TOOLS, PROFILE_HEADING, USER_PROFILE, call_for_json, capabilities, charter,
     document_sections, knowledge_text, load_agent, project_map, prompt_text, write_document,
 )
 from assistant_kernel.core.executors.digest import evolution_material
@@ -152,7 +152,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     context = [part for part in context if part[0] in fixed_keys] + [part for part in context if part[0] not in fixed_keys]
     documents = await asyncio.to_thread(document_sections, settings, task)
     output = prompt_text("pm-output")
-    cos_handoff = await kernel.project_kind(run["project_id"]) == "chief_of_staff"
+    is_cos = await kernel.project_kind(run["project_id"]) == "chief_of_staff"
+    cos_handoff = is_cos and "routing" in await asyncio.to_thread(capabilities, settings, run["project_id"])
     if cos_handoff:
         output += "\n\n" + prompt_text("pm-handoff")
     if operations.active(task):
@@ -210,7 +211,6 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
         return {"outcome": "invalid_output", "raw": model_result.final_text[:2000],
                 "model_metadata": model_result.metadata}
     proposal = parsed.get("route") if cos_handoff and parsed.get("outcome") == "completed" else None
-    is_cos = await kernel.project_kind(run["project_id"]) == "chief_of_staff"
     result = {**({"route": proposal} if proposal else {}), "outcome": parsed.get("outcome"), "summary": str(parsed.get("summary") or ""),
               "_capabilities": ["routing"] if cos_handoff else [],
               "_cos_handoff_status": ("No handoff submitted. Nothing has been sent." if cos_handoff else "Routing is disabled for this project.") if is_cos else None,

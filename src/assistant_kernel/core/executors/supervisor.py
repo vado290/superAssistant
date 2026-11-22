@@ -195,8 +195,8 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     caps = await asyncio.to_thread(capabilities, settings, project_id)
     project_kind = await kernel.project_kind(project_id)
     if project_kind == "chief_of_staff":
-        # CoS identity grants bounded business routing and shared-background proposals; Kernel still enforces writes.
-        caps = caps | {"routing", "project_management", "shared_context"}
+        # Routing requires the project's explicit capability, including for CoS.
+        caps = caps | {"project_management", "shared_context"}
     config = await asyncio.to_thread(load_agent, settings, project_id, "supervisor", purpose=purpose,
                                      task_kind=task["kind"] if task else None, project_kind=project_kind)
     card = await kernel.card(project_id)

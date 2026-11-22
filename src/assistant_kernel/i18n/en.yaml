@@ -313,6 +313,7 @@ card.handoff_details: |-
   Exact message to send:
   {handoff}
 mx.handoff_sent: '✅ The initial message was sent once to {project}''s {role}. Continue there for the conversation. Chief of Staff will not represent the target project in later turns.'
+mx.handoff_disabled: 'Not submitted for approval. Enable routing for this Chief of Staff project and request a new approval. Nothing was sent.'
 mx.handoff_permission_lost: 'Not sent. This project no longer has Chief of Staff routing authority. The approval item is closed.'
 mx.handoff_already_sent: 'This initial prompt was already delivered. Continue in the target channel.'
 mx.handoff_no_forward: This request was handed over here; automatic forwarding is disabled. Please handle it in this project or ask the user.
