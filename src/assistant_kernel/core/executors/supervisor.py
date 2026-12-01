@@ -280,7 +280,12 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     parsed, model_result = await call_for_json(
         ctx, run, config, "\n\n".join(sections) + image_note, task_id=str(task_id) if task_id else None, stage=None,
         session_id=None, tools=OPERATION_READ_ONLY_TOOLS if task and task.get("execution_mode") == "operation" else READ_ONLY_TOOLS, sandbox="read-only", images=images,
-        stable_prefix="\n\n".join(stable_sections))
+        stable_prefix="\n\n".join(stable_sections),
+        missing_decision_hint=(
+            'Your evaluation omitted a required decision or returned null. Restate your conclusion as one JSON object. '
+            'If all approved work is blocked on external evidence, use wait_for_receipt with receipt_kind external '
+            'and a concrete condition. Otherwise use the applicable decision. Do no new work.'
+            if purpose == 'evaluate' and run_input.get('reason') == 'pm_completed' else None))
     if parsed is None:
         return {"decision": "invalid_output", "raw": model_result.final_text[:2000],
                 "model_metadata": model_result.metadata}

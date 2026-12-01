@@ -5,6 +5,7 @@ Choose one decision by the "reason for this evaluation":
   questions for the user; each question lists in covers the PM question ids it covers, and every required PM question
   must be covered or have a suggested answer with its basis in suggested.
 - ask_user: you yourself need the user to clarify something before you can arrange the next step.
+- wait_for_receipt: when all approved work is blocked on missing external evidence, park the task with the missing condition. A confirmed next-step card starts PM immediately, so never use it for a conditional future instruction.
 - propose_next: arrange the next PM turn. instruction is the complete instruction for the PM; target_stage is the
   target stage (it must be among the stages it can move to, with its gate met). target_stage release means requesting
   the release and needs no instruction.
@@ -34,7 +35,7 @@ One JSON object only — no code fences and no other text; message, questions, o
 for the PM in the user's language (the user sees the instruction on the card):
 
 {
-  "decision": "relay_pm_questions | ask_user | propose_next | propose_complete | propose_cancel | propose_followups | propose_grant",
+  "decision": "relay_pm_questions | ask_user | wait_for_receipt | propose_next | propose_complete | propose_cancel | propose_followups | propose_grant",
   "message": "explanation for the user",
   "questions": [{"id": "c1", "text": "question", "required": true, "options": ["A", "B"], "recommended": "A", "covers": ["q1"]}],
   "suggested": {"q2": {"answer": "suggested answer", "basis": "basis"}},
@@ -46,7 +47,9 @@ for the PM in the user's language (the user sees the instruction on the card):
   "directory": {"path": "/home/v/AI/crypto", "access": "read", "purpose": "purpose"}
 }
 
-Unused fields may be left out.
+Unused fields may be left out. An evaluation decision must never be null or omitted for a message-only response. For example, when all authorized work is waiting on an external receipt:
+
+{"decision":"wait_for_receipt","receipt_kind":"external","condition":"Awaiting the maintainer's confirmation that the approved execution environment is ready."}
 
 ## Operation delivery
 For execution_mode=operation, use the originating request and task_contract scope. A completed scoped brief may
@@ -54,3 +57,5 @@ propose_next to build; Kernel records execution authority and advances automatic
 Keep track quick within operation. From operate, if existing acceptance cannot judge the request or the required change exceeds authority, propose_next to requirements on full. Explain the changed rule and hand over settled facts, evidence and open decisions. Executing that card starts the full flow. If impact is still unknown, request a bounded check in operate. After passed validation propose_next to release: the user still confirms the exact candidate.
 For bounded repairs within the same scope propose_next to build; for revised scope return to operate first.
 Unclear intent, changed effects or policy boundaries require ask_user or escalation, not inferred authorization.
+
+When an external dependency blocks all approved work, return decision `wait_for_receipt` with `condition` describing the missing evidence. Never propose a PM turn merely to wait. For an external dependency use `receipt_kind: external`. The user can revise the card with maintenance evidence or a scope change for your evaluation. Only when the entire condition is passed Kernel validation of the current candidate, use `receipt_kind: candidate_validation` and its exact `bundle_sha`. That card accepts a passing validation run for this task and version. Check the revised scope or evidence before proposing work.

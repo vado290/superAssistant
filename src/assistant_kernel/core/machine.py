@@ -601,6 +601,29 @@ def _supervisor_item(task, run_input: dict[str, Any], result: dict[str, Any]) ->
                               origin="pm", deliver_to="pm",
                               content={"message": message, "questions": _checked_questions(result["questions"]),
                                        "pm_questions": pm_questions, "suggested": result.get("suggested", {})})
+    if decision == 'wait_for_receipt':
+        condition = result.get('condition')
+        if not isinstance(condition, str) or not condition.strip():
+            raise InvalidResult('wait_for_receipt requires the missing evidence condition')
+        receipt_kind = result.get('receipt_kind', 'external')
+        if receipt_kind == 'candidate_validation':
+            bundle = (task['documents'].get('implementation_report') or {}).get('bundle_sha')
+            if not bundle or result.get('bundle_sha') != bundle:
+                raise InvalidResult('Candidate wait requires the current implementation bundle_sha')
+            requirement = {'kind': receipt_kind, 'bundle_sha': bundle}
+            question = f'Run ID for passed Kernel validation of candidate {bundle}'
+            message = question
+        elif receipt_kind == 'external':
+            requirement = {'kind': receipt_kind}
+            message = condition.strip()
+            question = 'Use revise to provide the external receipt or change the requested scope.'
+        else:
+            raise InvalidResult('Unknown wait receipt kind')
+        return cards.new_item(target_kind='task', target_id=str(task['task_id']), kind='questions',
+                              origin='supervisor', deliver_to='supervisor', content={
+                                  'message': message, 'wait_for_receipt': True, 'receipt_requirement': requirement,
+                                  'questions': [{'id': 'receipt_run', 'text': question,
+                                                 'required': receipt_kind == 'candidate_validation'}]})
     if decision == "ask_user":
         return cards.new_item(target_kind="task", target_id=str(task["task_id"]), kind="questions",
                               origin="supervisor", deliver_to="supervisor",
@@ -1418,14 +1441,32 @@ async def _questions_action(c, task, item, action, values, source_message_id):
         if not values.get("text"):
             raise ValueError("please write what you would like instead")
         return await to_supervising(c, task, "revise", text=values["text"],
-                                    unanswered=[q["text"] for q in item["content"]["questions"]],
+                                    unanswered=([item['content']['message']] if item['content'].get('wait_for_receipt')
+                                                else [q['text'] for q in item['content']['questions']]),
                                     pm_questions_dropped=bool(item["content"].get("pm_questions")))
     if action != "submit":
         raise ValueError("questions accept submit, revise or stop")
     answers = values.get("answers") or {}
+    waiting = item['content'].get('wait_for_receipt')
+    requirement = item['content'].get('receipt_requirement') or {}
+    if waiting and requirement.get('kind') != 'candidate_validation':
+        raise ValueError('Use revise to supply external evidence or change scope for this wait.')
     missing = [q["id"] for q in item["content"]["questions"] if q.get("required", True) and not answers.get(q["id"])]
     if missing:
         raise ValueError(f"required questions unanswered: {', '.join(missing)}")
+    if waiting:
+        bundle = requirement.get('bundle_sha')
+        docs = task['documents']
+        validation = docs.get('validation') or {}
+        if (not bundle or bundle != (docs.get('implementation_report') or {}).get('bundle_sha')
+                or validation.get('bundle_sha') != bundle or validation.get('passed') is not True):
+            raise ValueError('Current candidate lacks the required passed validation.')
+        evidence = await one(c, '''SELECT run_id FROM core.runs WHERE run_id::text=%s
+            AND project_id=%s AND task_id=%s AND run_type='validation' AND status='succeeded'
+            AND ended_at IS NOT NULL AND input->>'bundle_sha'=%s AND result @> '{"passed":true}'::jsonb''',
+            (str(answers.get('receipt_run', '')).strip(), task['project_id'], task['task_id'], bundle))
+        if not evidence:
+            raise ValueError('A passing validation run for this task and candidate is required.')
     payload = {"questions": item["content"]["questions"], "answers": answers,
                "note": values.get("text", ""), "source_message_id": _str(source_message_id)}
     if operations.active(task) and any(q["id"] == "operation_limit" for q in item["content"]["questions"]):

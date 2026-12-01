@@ -380,13 +380,17 @@ async def call_model(ctx, run: dict[str, Any], config: AgentConfig, prompt: str,
         await asyncio.to_thread(sync, settings, project_id, direction="out")
 
 
-async def call_for_json(ctx, run, config, prompt, **kwargs) -> tuple[dict[str, Any] | None, AgentTurnResult]:
+async def call_for_json(ctx, run, config, prompt, *, missing_decision_hint=None, **kwargs) -> tuple[dict[str, Any] | None, AgentTurnResult]:
     """Call the model; if the final message is not a JSON object, ask once in the same session to fix it."""
     result = await call_model(ctx, run, config, prompt, **kwargs)
     parsed = parse_json_object(result.final_text)
-    if parsed is None and result.physical_session_id:
+    fix = None
+    if parsed is None:
         fix = ("Your last message was not a valid JSON object. Follow the output requirements exactly: output only that "
                "JSON object and do no new work.")
+    elif missing_decision_hint and parsed.keys() <= {'decision', 'message'} and parsed.get('decision') is None:
+        fix = missing_decision_hint
+    if fix and result.physical_session_id:
         first = result
         try:
             result = await call_model(ctx, run, config, fix,

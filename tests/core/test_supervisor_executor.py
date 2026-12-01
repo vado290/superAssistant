@@ -80,6 +80,28 @@ async def test_new_pm_channel_input_is_reviewed_against_the_card(kernel, sim, di
     assert new["item_id"] != old["item_id"] and new["content"]["instruction"] == "做周报需求"
 
 
+@pytest.mark.parametrize('incomplete', [{'message': '继续暂停'}, {'decision': None, 'message': '继续暂停'}])
+async def test_completed_pm_message_only_repaired_into_external_wait(kernel, sim, dispatcher, fake_harness, incomplete):
+    tid = (await kernel.receive('p1', role='pm', text='Check offline work'))['task_id']
+    fake_harness.script('supervisor', propose('requirements'))
+    await settle(dispatcher)
+    await kernel.act('p1', (await sim.item('p1', tid))['item_id'], 'execute')
+    fake_harness.script('pm', {'outcome': 'completed', 'summary': 'Offline work done, waiting on maintenance',
+                               'questions': [], 'document': None})
+    condition = 'Maintenance receipt confirming the approved environment is ready'
+    fake_harness.script('supervisor', incomplete, {'decision': 'wait_for_receipt', 'receipt_kind': 'external',
+                                                  'condition': condition})
+    await settle(dispatcher)
+    evaluation, repair = fake_harness.calls[-2:]
+    assert 'Reason for this evaluation: pm_completed' in evaluation.prompt
+    assert 'wait_for_receipt' in next(line for line in evaluation.prompt.splitlines() if 'relay_pm_questions |' in line)
+    assert repair.physical_session_id and 'omitted a required decision' in repair.prompt
+    card = await sim.item('p1', tid)
+    assert card['content']['wait_for_receipt'] and card['content']['message'] == condition
+    assert (await sim.task(tid))['state'] == 'awaiting_user'
+    assert await kernel.claim('worker') is None
+
+
 async def test_invalid_supervisor_output_is_retried(kernel, sim, dispatcher, fake_harness):
     task_id = (await kernel.receive("p1", role="pm", text="做日报"))["task_id"]
     fake_harness.script("supervisor", {"decision": "jump_to_build"}, propose("requirements"))
