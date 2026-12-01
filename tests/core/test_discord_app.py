@@ -35,3 +35,49 @@ async def test_retirement_preserves_original_content_and_files():
     sent = message.edit.call_args.kwargs
     assert sent["content"] == "Original question and options\n\nStatus: answered"
     assert sent["attachments"] == [attachment] and sent["view"] is None
+
+
+async def test_answer_reconnects_only_before_sending(monkeypatch):
+    import asyncio
+    import aiohttp
+    import pytest
+    from unittest.mock import AsyncMock
+    from assistant_kernel.core.gateway.discord_app import AnswerConnector, _answer_deadline
+
+    connect = AsyncMock(side_effect=[asyncio.TimeoutError(), "connected"])
+    monkeypatch.setattr(aiohttp.TCPConnector, "connect", connect)
+    async with AnswerConnector() as connector:
+        marker = _answer_deadline.set(asyncio.get_running_loop().time() + 2)
+        try:
+            assert await connector.connect(None, [], None) == "connected"
+            assert connect.await_count == 2
+            _answer_deadline.set(0)
+            with pytest.raises(asyncio.TimeoutError):
+                await connector.connect(None, [], None)
+            assert connect.await_count == 2
+        finally:
+            _answer_deadline.reset(marker)
+        connect.side_effect = asyncio.TimeoutError()
+        with pytest.raises(asyncio.TimeoutError):
+            await connector.connect(None, [], None)
+        assert connect.await_count == 3
+
+
+async def test_public_fixture_prefills_the_discord_input_only_for_matching_requests():
+    from assistant_kernel.core.gateway.service import GatewayService
+
+    for product in ("USDM", "STOCKS"):
+        literal = "PUBLIC-FIXTURE-" + product
+        key = "design_public_test_" + product.lower()
+        text = f"请原样填入公开测试字符串 {literal}，用于验证条目。"
+        for field_key, question, expected in (
+            (key, text, literal),
+            ("account_api_key", text, None),
+            (key, "请输入凭据", None),
+            (key, text.replace(literal, literal + "-OTHER"), None),
+        ):
+            q = {"id": "q1", "text": question, "credential": {"key": field_key},
+                 "suggested_answer": "ignored-suggestion"}
+            field = GatewayService._field(q, {"q1": "ignored-draft"}, {})
+            modal = CoreModal(None, {"custom_id": "public-fixture-test", "title": "Answer", "fields": [field]})
+            assert modal.inputs["q1"].to_component_dict().get("value") == expected

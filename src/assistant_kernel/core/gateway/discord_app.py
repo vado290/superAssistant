@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import io
 import logging
 import os
@@ -9,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+import aiohttp
 import discord
 from discord import app_commands
 
@@ -23,6 +25,28 @@ STYLES = {"success": discord.ButtonStyle.success, "danger": discord.ButtonStyle.
           "primary": discord.ButtonStyle.primary, "secondary": discord.ButtonStyle.secondary}
 MODAL_ACTIONS = ("answer:", "revise")
 WAIT_SECONDS = 15
+
+
+# Only Answer's initial response inherits this deadline. Retrying connect() cannot replay a POST.
+_answer_deadline = ContextVar("answer_connect_deadline", default=None)
+
+
+class AnswerConnector(aiohttp.TCPConnector):
+    async def connect(self, req, traces, timeout):
+        deadline = _answer_deadline.get()
+        if deadline is None:
+            return await super().connect(req, traces, timeout)
+        loop = asyncio.get_running_loop()
+        for attempt in range(2):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("Answer connection deadline elapsed")
+            budget = min(1.0, remaining) if attempt == 0 else remaining
+            try:
+                return await asyncio.wait_for(super().connect(req, traces, timeout), budget)
+            except asyncio.TimeoutError:
+                if attempt:
+                    raise
 
 
 class CoreButton(discord.ui.DynamicItem[discord.ui.Button],
@@ -134,6 +158,11 @@ class CoreDiscordClient(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self._register_commands()
 
+    async def login(self, token: str) -> None:
+        # discord.py constructs its HTTP session during login, on the running event loop.
+        self.http.connector = AnswerConnector(limit=0)
+        await super().login(token)
+
     def _register_commands(self) -> None:
 
         @self.tree.command(name="status", description=i18n.t("discord.cmd_status"))
@@ -226,7 +255,20 @@ class CoreDiscordClient(discord.Client):
                 channel_id=str(interaction.channel_id), user_id=str(interaction.user.id),
                 interaction_id=str(interaction.id), custom_id=custom_id)
             if reply.modal:
-                await interaction.response.send_modal(CoreModal(self, reply.modal))
+                modal = CoreModal(self, reply.modal)
+                if not action.startswith("answer:"):
+                    await interaction.response.send_modal(modal)
+                    return
+                age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+                deadline = asyncio.get_running_loop().time() + 2.6 - max(age, 0)
+                marker = _answer_deadline.set(deadline)
+                try:
+                    await interaction.response.send_modal(modal)
+                except (asyncio.TimeoutError, discord.NotFound):
+                    # Interaction URLs contain tokens. Keep them out of error logs.
+                    log.warning("Answer modal unavailable for interaction %s", interaction.id)
+                finally:
+                    _answer_deadline.reset(marker)
             else:
                 await interaction.response.send_message(
                     reply.text or i18n.t("done.default"), ephemeral=True)

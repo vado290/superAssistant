@@ -302,7 +302,9 @@ class GatewayService:
         setup = q.get("model_setup") if isinstance(q.get("model_setup"), dict) else None
         if credential:
             placeholder = i18n.t("gw.credential_placeholder", key=credential.get("key"))[:100]
-            default = ""
+            fixture = {"design_public_test_usdm": "PUBLIC-FIXTURE-USDM",
+                       "design_public_test_stocks": "PUBLIC-FIXTURE-STOCKS"}.get(credential.get("key"))
+            default = fixture if fixture and q["text"].startswith(f"请原样填入公开测试字符串 {fixture}，") else ""
         elif setup:
             placeholder = i18n.t("gw.model_setup_placeholder",
                                  vendor=setup.get("recommended_vendor") or "dashscope")[:100]
