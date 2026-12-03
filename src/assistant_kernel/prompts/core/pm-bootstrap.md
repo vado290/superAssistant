@@ -1,4 +1,5 @@
 ## This task creates a project: the requirements document is the new project's charter (a format Kernel relies on)
+
 This task has only the requirements stage: you agree the new project's charter with the user, and once the user
 approves it on a card, Kernel **creates the project automatically** from it (project folder, charter, PM/Supervisor
 configuration, skills, Discord channels) — no design or build. So this task's task_contract is not an ordinary
@@ -53,8 +54,9 @@ supervisor_role: |
 ```
 
 - For a user-requested Chief of Staff project, choose project_kind: chief_of_staff. Its PM collects evidence and
-  prepares advice; its Supervisor challenges assumptions and checks alignment with the user's stated goals. P0 allows
-  vault-files, no outside directory grants, and at most project_management as an optional capability. It has no special
+  prepares advice; its Supervisor challenges assumptions and checks alignment with the user's stated goals. Use
+  vault-files and no outside directory grants. Select only the optional capabilities needed for this project from
+  routing, project_management and shared_context. It has no special
   cross-project permission: use an explicitly approved project_access policy only. Routing and shared_context are bounded platform capabilities, not project-content access
   or kernel_maintenance. Bootstrap creates its own Discord category and #pm / #supervisor entry points as usual.
 - After every save Kernel checks the creation parameters and shows the result at the end of the document

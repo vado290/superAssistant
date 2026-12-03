@@ -183,6 +183,29 @@ def review_baseline(task: dict[str, Any]) -> dict[str, str] | None:
     return baseline if all(baseline.values()) else None
 
 
+def pilot_review_basis(task: dict[str, Any]) -> dict[str, Any] | None:
+    """Pilot reviews can diagnose a failed validation as well as review a passing one."""
+    docs = task['documents']
+    bundle = (docs.get('implementation_report') or {}).get('bundle_sha')
+    validation = docs.get('validation') or {}
+    if not bundle or validation.get('bundle_sha') != bundle or type(validation.get('passed')) is not bool:
+        return None
+    return {'bundle_sha': bundle, 'validation_sha': validation_fingerprint(task),
+            'validation_passed': validation['passed']}
+
+
+def pilot_review_valid(basis, current, receipt) -> bool:
+    if not basis or basis != current or not isinstance(receipt, dict):
+        return False
+    if any(receipt.get(key) != basis[key] for key in ('bundle_sha', 'validation_sha')):
+        return False
+    if not isinstance(receipt.get('finding'), str) or not receipt['finding'].strip():
+        return False
+    if receipt.get('verdict') == 'rework':
+        return receipt.get('return_to') == 'build'
+    return receipt.get('verdict') == 'pass' and basis['validation_passed'] and receipt.get('return_to') is None
+
+
 def review_error(task: dict[str, Any]) -> str | None:
     """Full-delivery release eligibility, not the historical validity of a release approval."""
     if not approval_valid(task, "design"):

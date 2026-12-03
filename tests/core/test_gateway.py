@@ -96,6 +96,23 @@ async def test_questions_are_answered_in_a_prefilled_modal(gateway, sim, kernel)
     assert run["input"]["answers"] == {"c_q1": "团队和老板"}
 
 
+async def test_external_receipt_wait_offers_revision_only(gateway, sim):
+    await say(gateway, "检查外部联网入口")
+    condition = "需要 Kernel 确认联网执行入口"
+    sim.script("supervisor:evaluate", {"decision": "wait_for_receipt", "condition": condition})
+    await sim.drain()
+    await gateway.sync_cards()
+    card = gateway.transport.last_card()
+    assert [b["label"] for b in card["buttons"]] == ["Other thoughts…", "Stop task"]
+
+    item_id = card["buttons"][0]["custom_id"].split(":")[1]
+    old_answer = await gateway.on_button(
+        channel_id=SUP_CH, user_id=USER, interaction_id="old-answer",
+        custom_id=f"core:{item_id}:answer:0")
+    assert old_answer.text == i18n.t("gw.external_wait_answer")
+    assert (await gateway.kernel.card("p1"))["items"][0]["item_id"] == item_id
+
+
 async def test_questions_can_be_answered_with_other_thoughts(gateway, sim):
     received = await say(gateway, "写今天测试的三条要点")
     sim.script("supervisor:evaluate", {"decision": "ask_user", "message": "缺内容",
@@ -270,3 +287,69 @@ async def test_response_history_redacts_credentials(gateway, sim):
     receipt = gateway.transport.in_channel(SUP_CH)[-1]["text"]
     assert "private-test-value" not in receipt
     assert "Credential provided" in receipt and "local" in receipt
+
+
+async def test_saved_credential_form_rechecks_project_item_and_store(gateway, sim, monkeypatch):
+    from unittest.mock import AsyncMock
+    from assistant_kernel.core import credentials
+    from assistant_kernel.core.cards import StaleItem
+
+    vault = gateway.kernel.settings.data_root / "vaults" / "p1"
+    value = {"api_key": "fixture-key", "api_secret": "fixture-private-sentinel"}
+    credentials.put(vault, "sample_account", value)
+    await say(gateway, "Use the existing project account")
+    sim.script("supervisor:evaluate", {"decision": "ask_user", "message": "Access details",
+               "questions": [{"id": "key", "text": "Account", "credential": {"key": "sample_account"}}]})
+    await sim.drain()
+    await gateway.sync_cards()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(gateway, "_item", AsyncMock(side_effect=AssertionError("database read on warm open")))
+        modal = (await click(gateway, "Answer")).modal
+    assert modal["fields"][0]["default"] == "@saved"
+    assert "fixture-private-sentinel" not in str(modal)
+    item = modal["custom_id"].split(":")[1]
+    submit = dict(channel_id=SUP_CH, user_id=USER, custom_id=modal["custom_id"], values={"key": "@saved"})
+    credentials.delete(vault, "sample_account")
+    assert "no longer available" in (await gateway.on_modal(interaction_id="removed", **submit)).text
+    assert credentials.get(vault, "sample_account") is None
+    credentials.put(vault, "sample_account", value)
+    assert (await gateway.on_modal(interaction_id="accepted", **submit)).text == "Answers submitted."
+    assert credentials.get(vault, "sample_account")["value"] == value
+    with pytest.raises(StaleItem):
+        await gateway.kernel.act("p1", item, "answer_page", {"answers": {"key": "late-value"}})
+    run = await gateway.kernel.claim("w1")
+    assert run["input"]["answers"]["key"].startswith("(saved as project credential sample_account;")
+    assert "fixture-private-sentinel" not in str(run["input"])
+    assert credentials.get(vault, "sample_account")["value"] == value
+
+async def test_edit_clear_and_reopen_before_optional_last_page(gateway, sim, kernel):
+    await say(gateway, "Collect preferences")
+    questions = [{"id": f"s{i}", "text": f"Choice {i}", "required": i == 0,
+                  "options": ["base", "new"], "recommended": "base"} for i in range(6)]
+    sim.script("supervisor:evaluate", {"decision": "ask_user", "message": "Preferences", "questions": questions})
+    await sim.drain()
+    await gateway.sync_cards()
+    live_card = await kernel.card("p1")
+    target = live_card["items"][0]["target"]["id"]
+    await kernel.save_draft("p1", target, {"s5": "previous draft", "unrelated": "another revision"})
+    first = (await click(gateway, "Answer 1-5")).modal
+    assert all(f["default"] == "base" and f["paragraph"] for f in first["fields"])
+    async def send(form, event, answers):
+        return await gateway.on_modal(channel_id=SUP_CH, user_id=USER, interaction_id=event,
+                                      custom_id=form["custom_id"], values=answers)
+    edited = {f"s{i}": "base" for i in range(5)}
+    edited.update(s0="My revised answer", s1="")
+    assert (await send(first, "edited-page", edited)).text.startswith("This page is saved")
+    assert await kernel.claim("should-wait") is None
+    again = (await click(gateway, "Answer 1-5", interaction="reopen")).modal
+    assert [f["default"] for f in again["fields"]][:2] == ["My revised answer", ""]
+    last = (await click(gateway, "Answer 6-6", interaction="last")).modal
+    assert last["fields"][0]["default"] == "previous draft"
+    assert (await send(last, "finish", {"s5": "base"})).text == "Answers submitted."
+    run = await kernel.claim("worker")
+    assert run["input"]["answers"] == {**edited, "s5": "base"}
+
+def test_long_suggestion_requires_explicit_edit():
+    item = {"content": {"suggested": {}}}
+    field = GatewayService._field({"id": "q", "text": "Your answer?", "recommended": "x" * 4001}, {}, item)
+    assert field["default"] == "" and "4,000" in field["placeholder"]

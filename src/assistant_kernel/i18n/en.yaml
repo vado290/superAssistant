@@ -169,6 +169,7 @@ gw.evolve: 'A review is scheduled: the PM looks back at recent runs and proposes
 gw.cancel_confirm: 'Cancel the current task? Send: /cancel {word}'
 gw.no_permission: You may not act on this card.
 gw.modal_answer: Answer the questions
+gw.external_wait_answer: This task is waiting for external evidence. Use "Other thoughts…" to provide the evidence or change the scope.
 gw.modal_other: Other thoughts
 gw.modal_revise: Change the next step
 gw.other_label: No need to answer — tell me what you think
@@ -179,7 +180,7 @@ gw.missing: 'Required questions still unanswered: {list}'
 gw.cannot: 'Cannot do that: {error}'
 gw.no_channel: (the target project's channel is not configured)
 gw.reminder: '⏰ A card has been waiting about {hours} hours: {link}'
-gw.credential_placeholder: Saved as project credential {key}; never in the conversation record
+gw.credential_placeholder: Enter the requested credential. @saved uses an existing project entry.
 gw.model_setup_placeholder: 'API key for {vendor} (or "vendor: key"), or: skip / later'
 gw.optional_options: 'Optional: {options}'
 cmd.models_header: 'Model settings ({file}; each value comes from the first that sets it: the agent''s config, its profile, defaults[role], default_profile, then Codex''s own default). Change them in that file; they apply from the next turn.'
@@ -220,7 +221,35 @@ cmd.cancel_publishing: The task is being released (or a project is being created
 cmd.cancel_published: The task has entered the release and cannot be cancelled midway; check the result when it arrives — cancelling does not undo a release that already happened.
 cmd.cancelled: 'Task cancelled: {goal}'
 discord.error_reply: Something went wrong. Check the latest card in the Supervisor channel to see whether it took effect; if not, press again.
+discord.cmd_new: Open a form to create a separate project task
+discord.new_title: Create a separate task
+discord.new_field: Task goal (submit to create)
+discord.new_receipt: 'Task {task} registered in this project.'
+discord.reopen_new: Open /new in the project PM channel and enter a task goal.
+discord.cmd_goal: View the active Kernel task goal (read-only)
+discord.goal_read_only: Native thread goal setting is unavailable in this gateway. To discuss a goal, message the PM directly. Nothing was changed.
+discord.pm_only: This command requires an authorized user in a project PM channel.
+discord.command_error: Could not confirm the result. Check the project status before retrying.
 discord.cmd_status: Tasks and cards of this project
+discord.cmd_help: List shared Discord menu commands
+discord.cmd_pm: Open the project PM channel
+discord.cmd_binding: Show this channel's project and role
+discord.cmd_whoami: Identify the project agent in this channel
+discord.cmd_prompt: Read the proposed instruction from the current next-step card
+discord.cmd_stage: Show the active task stage and state
+discord.cmd_why: Show the current state and outstanding decisions
+discord.cmd_kernel-status: Show project status and its five most recent runs
+discord.cmd_audit: Review recent project activity and recorded changes
+discord.cmd_resume: Find the current cards for continuing work
+discord.cmd_supervisor: Open the Supervisor channel or submit a consultation
+discord.cmd_binding_admin: Show how project channel bindings are managed
+discord.managed_binding: 'Channel bindings are managed as a PM/Supervisor pair in config/core-discord.yaml. Ask the installation owner to update the pair. This command made no change.'
+discord.resume_cards: 'Continue via the current Supervisor card below. Legacy run IDs cannot resume work in this Kernel.'
+discord.route: 'Project {project} · channel role {role}'
+discord.consult_sent: 'Consultation received. Follow the reply in <#{channel}>.'
+discord.no_plan: No next-step card is awaiting approval.
+discord.no_runs: No runs recorded in this project.
+discord.audit_summary: 'Last {days} days: {tasks} non-review tasks updated, {actions} card actions, {failed} failed or retried runs.'
 discord.cmd_pending: List the open cards
 discord.cmd_cancel: Cancel the active task
 discord.cmd_cancel_confirm: Confirm the cancellation
@@ -428,6 +457,7 @@ mx.model_change_error: "Model change was not applied: {error}"
 mx.model_change_title: "Model change: {purpose}"
 mx.model_change_done: "Model route updated: {purpose} → {profile}; configuration {version}. Applies to the next call."
 
+decision.role_memory: "Review role memory"
 decision.model_change: "Change model"
 decision.handoff: "Send prepared handoff"
 decision.handoff: "Send prepared handoff"
@@ -437,3 +467,10 @@ mx.operation_limit: "The bounded operation turn budget is exhausted. Review the 
 
 mx.operation_scope_confirm: "Confirm the updated operation scope: {targets}. This permits building and validation;\
   \ publication still needs approval."
+gw.credential_missing: "Saved credential {key} is no longer available. Reopen the current question."
+discord.modal_retry: "Discord timed out while opening this form. Reopen it to start a fresh interaction."
+discord.reopen_form: "Reopen form"
+gw.answer_duplicate: "This submission was already received. Check the current project card."
+card.edit_answers_help: Open Answer to edit the suggested text or submit it as shown. For multiple pages, submit each page.
+card.external_evidence_help: Waiting for an external receipt. Use Other thoughts to provide evidence or revise the request.
+gw.long_suggestion: The suggestion exceeds 4,000 characters. Enter your answer using the card as a reference.

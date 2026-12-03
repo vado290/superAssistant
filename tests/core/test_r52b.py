@@ -64,6 +64,15 @@ def test_map_validation_with_candidate_files(kernel_settings, project_files):
     assert check_map(kernel_settings, "p1", "t4") == ["map product/entries/daily.py points to a file that does not exist"]
     candidates(vault, "t5", {"knowledge/map.yaml": "entries: ["})
     assert len(check_map(kernel_settings, "p1", "t5")) == 1
+    candidates(vault, 'delete-map', {'knowledge/map.yaml': None})
+    assert check_map(kernel_settings, 'p1', 'delete-map') == ['cannot delete the required project map: knowledge/map.yaml']
+    valid = MAP + '  - {path: product/entries/daily.py, purpose: report}\n'
+    candidates(vault, 'valid-replacement', {'knowledge/map.yaml': valid})
+    assert check_map(kernel_settings, 'p1', 'valid-replacement') == []
+    candidates(vault, 'broken-reference', {'knowledge/map.yaml': valid + '  - {path: absent.txt, purpose: notes}\n'})
+    assert check_map(kernel_settings, 'p1', 'broken-reference') == ['map absent.txt points to a file that does not exist']
+    candidates(vault, 'unrelated', {'notes.txt': 'notes'})
+    assert check_map(kernel_settings, 'p1', 'unrelated') == []
 
 
 def test_a_repository_map_can_name_project_folder_files(tmp_path):
@@ -118,6 +127,16 @@ async def test_rollout_runs_once_per_version_and_commits_only_skills(kernel, ker
     assert "notes.md" in projectgit.git("status", "--porcelain", cwd=project_files)   # not swept into that commit
     assert await vault_sync._sync_templates(kernel, kernel_settings) == 0          # same Kernel version: once
     # ROUND5 D24 restored in 0.45.11: the per-version rollout runs alongside the (disabled) adoption policy path.
+
+
+async def test_rollout_limited_to_selected_project(kernel, kernel_settings, project_files, monkeypatch):
+    monkeypatch.setenv('CORE_TEAM_PROJECT', 'p1')
+    other = kernel_settings.data_root / 'vaults' / 'p2'
+    before = {p.relative_to(other): p.read_bytes() for p in other.rglob('*') if p.is_file()}
+    for _ in range(2):
+        await vault_sync._sync_templates(kernel, kernel_settings)
+        assert {p.relative_to(other): p.read_bytes() for p in other.rglob('*') if p.is_file()} == before
+    assert skills.offered(project_files)['offered_roles']
 
 
 def test_release_commits_name_the_task_and_carry_external_changes(tmp_path):

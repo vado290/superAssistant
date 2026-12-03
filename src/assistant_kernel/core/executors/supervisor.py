@@ -11,7 +11,7 @@ from assistant_kernel.core import grants, iterlog, rules
 from assistant_kernel.core.runtime import DEFAULT_TZ, local_time
 from assistant_kernel.core import skills as skill_rules
 from assistant_kernel.core.executors.common import (
-    DOMAIN_BRIEF, PROFILE_HEADING, OPERATION_READ_ONLY_TOOLS, READ_ONLY_TOOLS, USER_PROFILE, call_for_json, capabilities, charter, knowledge_text, load_agent,
+    DOMAIN_BRIEF, PROFILE_HEADING, OPERATION_READ_ONLY_TOOLS, READ_ONLY_TOOLS, current_profile, call_for_json, capabilities, charter, knowledge_text, load_agent,
     project_catalog_for_run, prompt_text, read_document, render_documents,
 )
 
@@ -205,7 +205,9 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     project_charter = await asyncio.to_thread(charter, settings, project_id)
     if project_charter:
         stable_sections.append("## Project charter\n\n" + project_charter)
-    profile = await asyncio.to_thread(knowledge_text, settings, project_id, USER_PROFILE)
+    message_id = run_input.get("message_id") or (task or {}).get("source_message_id")
+    message = await kernel.get_message(message_id) if message_id else None
+    profile = await asyncio.to_thread(current_profile, settings, project_id, message)
     if profile:
         stable_sections.append(PROFILE_HEADING + profile)
     stable_sections.append("## Your role in this project\n\n" + config.role_text)
@@ -224,7 +226,31 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
         fixed.append(prompt_text("routing"))
     sections = fixed + [part for part in stable_sections[1:] if part not in fixed]
     stable_sections = fixed
+    if purpose in ('consult','evaluate'):
+        sections.append('For a staffing gap compare existing staff and skills first. To request user approval, '
+            'return propose_personnel with operation (hire, revise, merge, retire), role_id, reason and shared_scope. '
+            'For a merge into a narrower scope, supply successor, summary_work_ids and a new public_background safe for that scope. '
+            'For hire/revise also specify first_task and acceptance. For hire list required_skills as exact name@version labels for the first task, or [] when none. '
+            'Once these versions are installed, propose verify_skills with role_id, appointment_id, shared_scope, reason, '
+            'a shared business exercise and its exact expected_summary for owner approval. For a transfer specify successor. '
+            'Kernel loads published role files, validates the scope and prepares a version-bound preview. '
+            'To enroll an idle file-delivery business project use enroll, public_background and business_roles. '
+            'For consultations include reply. Never claim that a proposal itself appointed a role.')
+    from assistant_kernel.core import role_memory
+    memory_sha, memory_text = await role_memory.snapshot(kernel, project_id, 'supervisor')
+    if memory_text:
+        sections.append(memory_text)
     # Mutable facts are deliberately appended after the stable role/skill contract.
+    if purpose in ('consult', 'evaluate'):
+        directory = await kernel.staff_directory(project_id)
+        if directory:
+            sections.append('Current approved team: ' + json.dumps(directory, ensure_ascii=False, default=str))
+            if purpose == 'consult' and not run_input.get('consulted_role'):
+                sections.append('For a new specialist question return ask_staff {role_id, question}. Include only an authorized shared brief. '
+                                'If private information is needed, ask the user which facts can be shared. '
+                                'For a missing position, a hire proposal can include duties for a new read-only role. Compare existing duties first.')
+            if run_input.get('staff_gap'):
+                sections.append('PM staffing draft for independent review (not yet appointed): ' + json.dumps(run_input['staff_gap'], ensure_ascii=False))
     sections.append(await situation_line(kernel, run_input, task))
     sections.append(await project_situation(kernel, settings, project_id, task))
     if task:
@@ -243,10 +269,15 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
         sections.append("## Current task\n\n(the project has no active task)")
     sections.append("## Recent conversation\n\n" + render_messages(await kernel.recent_messages(run["project_id"])))
     sections.append("## Current card\n\n" + render_card(card))
+    if purpose == 'evaluate' and task and task.get('execution_mode') == 'operation' and task['stage'] == 'operate':
+        roster = await kernel.delivery_roles(project_id)
+        if roster:
+            sections.append('For a maintained text-file proposal you may name execution_role from this roster. '
+                            'The execution card approves the role, the shared instruction and the target files. '
+                            + json.dumps(roster, default=str))
     if purpose == "evaluate":
         sections.append("## This evaluation\n\n" + render_reason(run_input))
     elif purpose == "review_input":
-        message = await kernel.get_message(run_input["message_id"])
         sections.append(f"## The user's new message\n\n{message['body'].get('text', '')}")
     elif purpose == "observe":
         payload = dict(observed["payload"])
@@ -258,10 +289,18 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
                         + "```text\n" + json.dumps(untrusted, ensure_ascii=False)[:3000].replace("```", "'''")
                         + "\n```")
     else:
-        message = await kernel.get_message(run_input["message_id"])
         if run_input.get("model_setup_result"):
             sections.append("## Model setup result (sanitized by Kernel; re-read catalog and continue the proposal)\n\n"
                             + json.dumps(run_input["model_setup_result"], ensure_ascii=False))
+        if run_input.get('consulted_role'):
+            sections.append('Use this read-only specialist result as evidence to answer the original request:\n'
+                            + json.dumps(run_input['consulted_role'], ensure_ascii=False))
+        else:
+            available = await kernel.consultable_work(project_id)
+            if available:
+                sections.append('For a read-only follow-up on an existing report, optionally return '
+                                'consult_work with exactly role_id, work_id and accepted_run from this list. '
+                                'Kernel shares only the selected record.\n' + json.dumps(available, default=str))
         source = message["body"].get("handoff_from")
         title = f"Request handed over from project {source} (handoff note)" if source else \
             "What the user said in the Supervisor channel"
@@ -322,6 +361,9 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
         except ValueError as exc:
             checked["_grant_error"] = str(exc)
     # Kernel facts go last so a model reply can never set them.
-    return {**parsed, "config_sha256": config.config_sha256, "skills": list(config.skill_labels),
+    candidate = role_memory.proposal(parsed.pop('role_memory_proposal', None))
+    parsed.pop('role_memory_sha', None)
+    return {**parsed, **({'role_memory_sha': memory_sha, 'role_memory_proposal': candidate} if memory_sha else {}),
+            "config_sha256": config.config_sha256, "skills": list(config.skill_labels),
             "usage": model_result.usage.model_dump(), "model_metadata": model_result.metadata, "_capabilities": sorted(caps),
             "_input_images": list(images), "_model_gates": gates, **checked}

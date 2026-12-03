@@ -27,6 +27,9 @@
 (to be written: budget, time, compliance, technology, …)
 (Once clear, briefly name long-term delivery locations, existing repositories or granted directories, data retention requirements and important exceptions; the detailed structure lives in the map or the project's documents. Without such agreements no directory tree is needed; this note does not mean a directory exists or access is granted.)
 
+## Team responsibilities
+The PM coordinates the current task and staff bring blockers to the PM. Where project staffing is enabled, the PM checks the approved staff directory before routing work. For a lasting gap the PM drafts responsibilities, authority, first assignment and acceptance criteria. The independent Supervisor compares existing staff and proposes appointments. The owner approves changes. Kernel records approved versions, enforces access and accepts work receipts. Consult the live directory for current staff and workload. When enabled, the five delivery roles can advise without advancing a formal stage. Installing a role template does not authorize dispatch.
+
 ## 7 Routing
 - Aliases:
 - Typical requests:

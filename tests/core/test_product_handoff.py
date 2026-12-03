@@ -21,7 +21,7 @@ def test_report_output():
 
 
 async def occurrence(kernel, day, *, stale=False):
-    spec = {'type': 'agent', 'prompt': 'Count sales', 'post_result': 'supervisor'}
+    spec = {'type': 'agent', 'entry': 'agents/analyst', 'prompt': 'Count sales', 'post_result': 'supervisor'}
     async with kernel.db.tx() as c:
         job = await one(c, """INSERT INTO core.jobs(project_id, job_id,kind,spec,manifest_sha)
             VALUES ('p1','daily','job',%s,'test') ON CONFLICT (project_id,job_id) DO UPDATE SET spec=excluded.spec

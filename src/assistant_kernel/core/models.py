@@ -156,7 +156,7 @@ def update(settings, change):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def bind(settings, project_id: str, purposes: dict[str, str], *, expected_version=None, receipt=None):
+def bind(settings, project_id: str, purposes: dict[str, str], *, expected_version=None, receipt=None, validate=None):
     def apply(data):
         data.setdefault("schema_version", "kernel-models.v2")
         project = data.setdefault("projects", {}).setdefault(project_id, {})
@@ -164,6 +164,8 @@ def bind(settings, project_id: str, purposes: dict[str, str], *, expected_versio
             return {"config_version": version(data), "purposes": project.get("purposes", {})}
         if expected_version and version(data) != expected_version:
             raise ValueError("model configuration changed; refresh the proposal")
+        if validate:
+            validate(data)
         for purpose, name in purposes.items():
             if name not in profiles(settings, data):
                 raise ValueError(f"unknown model profile {name!r}")

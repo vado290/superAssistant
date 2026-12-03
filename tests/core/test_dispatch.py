@@ -171,7 +171,7 @@ async def test_model_cap_claim_filters_agents_but_allows_scripts(kernel):
     async with kernel.db.tx() as c:
         for project, kind in (("p1", "agent"), ("p2", "script")):
             await machine.enqueue_job(c, {"project_id": project, "job_id": kind, "kind": "job",
-                "spec": {"type": kind}}, datetime.now(timezone.utc), manual=True, mutex_key=f"job:{project}:{kind}")
+                "spec": {"type": kind, "entry": "agents/analyst" if kind == "agent" else "scripts/report.py"}}, datetime.now(timezone.utc), manual=True, mutex_key=f"job:{project}:{kind}")
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def executor(run, ctx):

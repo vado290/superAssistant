@@ -20,7 +20,7 @@ The last message of this turn is one JSON object only — no code fences and no 
   `"credential": {"key": "binance_api", "service": "Binance API", "purpose": "place orders and read positions"}`
   (key in lowercase letters and underscores). Such a question goes straight to the user on a card (not relayed by the
   Supervisor); Kernel stores the answer in the project's credential store and you receive a "saved" note instead —
-  read the value with get_credential when you need it. Never write a credential's value into any document, file or
+  use the approved credential reference in the authorized execution path. Never write a credential's value into any document, file or
   message.
 - Model vendor keys are never credential questions. When a Model plan row's vendor is not configured
   (kernel_model_catalog), ask with a question marked

@@ -43,6 +43,7 @@ class AgentTurnRequest:
     disabled_skill_paths: tuple[str, ...] = ()
     selected_skill_paths: tuple[str, ...] = ()
     bounded_workspace: bool = False
+    generation_workspace_only: bool = False
 
 
 @dataclass(frozen=True)

@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import uuid
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,7 @@ from assistant_kernel.storage import ProjectRuntimeManager
 SAFE_KIND = re.compile(r"^[a-z][a-z0-9._-]{0,79}$")
 RESOURCE_KINDS = {"document", "message", "source", "receipt", "trace"}
 ACTOR_TYPES = {
-    "user", "kernel", "supervisor", "pm", "native_subagent",
+    "user", "kernel", "supervisor", "pm", "native_subagent", "project_role",
     "validator", "publisher",
 }
 
@@ -154,9 +154,16 @@ class TaskDocumentService:
             # Recheck the parent immediately before the atomic write. A maintenance
             # cleanup can remove an empty run subtree between the first mkdir and here.
             target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_suffix(target.suffix + f".{uuid.uuid4().hex}.tmp")
-            temporary.write_bytes(encoded)
-            temporary.replace(target)
+            # Keep the staging name within the final revision's Windows path budget.
+            temporary = target.parent / f"{secrets.token_hex(12)}.tmp"
+            stream = temporary.open("xb")
+            try:
+                with stream:
+                    stream.write(encoded)
+                temporary.replace(target)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
         relative = target.relative_to(self.runtime.ensure(project_id).vault_root)
         return resource_ref(
             kind="document", identity=document_id,

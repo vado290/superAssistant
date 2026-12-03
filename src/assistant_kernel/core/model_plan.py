@@ -237,15 +237,34 @@ def catalog_view(settings, task: dict[str, Any] | None = None) -> dict[str, Any]
     return view
 
 
+def _binding_identity(settings, route, required):
+    from assistant_kernel.core import model_secrets
+    import hashlib
+    import json
+    fields = {k: route[k] for k in ("profile", "spec", "provider", "model", "protocol", "capability", "base_url")}
+    if route["capability"] != "agent":
+        revision, verified = model_secrets.capability_revision(settings, route)
+        if required and not verified:
+            raise ValueError("model capability test missing; reconcile before completing release")
+        fields["credential_revision"] = revision
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
 def release_bindings(settings, task):
-    """Capture approved purpose choices; empty/legacy plans never erase released routes."""
+    """Freeze each selected route independently of unrelated config changes."""
     from assistant_kernel.core import models
     document = (task.get("documents") or {}).get(plan_document(task)) or {}
-    rows = document.get("model_plan") or []
-    return {"document_sha": document.get("sha256"), "config_version": models.version(models.load(settings)),
-            "purposes": {row["purpose"]: row["profile"] for row in rows},
-            "profiles": {row["profile"]: models.route(settings, row["capability"], profile=row["profile"])["spec"]
-                         for row in rows}}
+    data = models.load(settings)
+    frozen = {"document_sha": document.get("sha256"), "config_version": models.version(data),
+              "purposes": {}, "identities": {}}
+    for row in document.get("model_plan") or []:
+        purpose = row["purpose"]
+        route = models.route(settings, row["capability"], profile=row["profile"], data=data)
+        required = bool(row.get("required"))
+        frozen["purposes"][purpose] = row["profile"]
+        frozen["identities"][purpose] = {"capability": row["capability"], "required": required,
+                                       "digest": _binding_identity(settings, route, required)}
+    return frozen
 
 
 def activate_release(settings, task, run):
@@ -253,9 +272,14 @@ def activate_release(settings, task, run):
     frozen = (task.get("approvals") or {}).get("release", {}).get("model_bindings") or {}
     if not frozen.get("purposes"):
         return None
-    # A changed profile needs a refreshed release approval, not silent activation of a different model.
-    for name, spec in frozen["profiles"].items():
-        actual = models.route(settings, spec.get("capability", "agent"), profile=name)["spec"]
-        if actual != spec:
-            raise ValueError("approved model profile changed; reconcile configuration before completing release")
-    return models.bind(settings, task["project_id"], frozen["purposes"], receipt=str(run["run_id"]))
+
+    def validate(data):
+        for purpose, profile in frozen["purposes"].items():
+            identity = frozen.get("identities", {}).get(purpose)
+            if not identity:
+                raise ValueError("legacy model approval needs reconciliation")
+            route = models.route(settings, identity["capability"], profile=profile, data=data)
+            if _binding_identity(settings, route, identity["required"]) != identity["digest"]:
+                raise ValueError("approved model route changed; reconcile before completing release")
+
+    return models.bind(settings, task["project_id"], frozen["purposes"], receipt=str(run["run_id"]), validate=validate)

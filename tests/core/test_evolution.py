@@ -31,7 +31,8 @@ def dispatcher(kernel, kernel_settings, fake_harness, project_files):
     return d
 
 
-async def test_evolution_review_to_followups(kernel, sim, dispatcher, fake_harness, kernel_settings):
+@pytest.mark.parametrize('team', [False, True, 'weekly'])
+async def test_evolution_review_to_followups(kernel, sim, dispatcher, fake_harness, kernel_settings, team):
     # a week of use: the user rewrote a proposed step, then stopped the task
     task_id = (await kernel.receive("p1", role="pm", text="做一个日报工具"))["task_id"]
     dispatcher.scripts.add("supervisor:evaluate", next_step("requirements", "梳理日报需求"),
@@ -41,7 +42,21 @@ async def test_evolution_review_to_followups(kernel, sim, dispatcher, fake_harne
     await settle(dispatcher)
     await kernel.cancel_task(task_id)
 
-    evolution = await kernel.start_evolution("p1")
+    if team:
+        async with kernel.db.tx() as c:
+            await c.execute("INSERT INTO core.pilot_threads(project_id, shared_scope, public_background) VALUES ('p1','shared','review')")
+        dispatcher.team_project = 'p1'
+    if team == 'weekly':
+        async with kernel.db.tx() as c:
+            await c.execute("UPDATE core.projects SET settings=settings || '{\"weekly_evolution\":true}' WHERE project_id='p1'")
+        now = datetime.now(ZoneInfo('Asia/Shanghai'))
+        sunday = (now - timedelta(days=now.isoweekday() % 7)).replace(hour=13, minute=0)
+        assert await kernel.schedule_evolution(sunday) == ['p1']
+        assert await kernel.schedule_evolution(sunday) == []
+        async with kernel.db.tx() as c:
+            evolution = await (await c.execute("SELECT * FROM core.tasks WHERE project_id='p1' AND kind='evolution'")).fetchone()
+    else:
+        evolution = await kernel.start_evolution("p1")
     assert evolution["kind"] == "evolution" and evolution["state"] == "pm"      # no click needed to start
     fake_harness.script("pm", {"outcome": "completed", "summary": "建议默认周报", "questions": [],
                                "document": {"kind": "improvement_proposal", "markdown": "# 改进建议\n1. 默认周报\n## 上期效果复核\n```yaml\n[]\n```"}})
@@ -57,8 +72,7 @@ async def test_evolution_review_to_followups(kernel, sim, dispatcher, fake_harne
     assert fake_harness.calls[-1].sandbox == "read-only"
     assert "Self-contained input" in prompt and "database summary has no readable file, attach the relevant original text" in prompt
     assert "of writing domain_brief does not apply" in prompt
-    assert "assistant-capability-maintenance:" in prompt
-    assert "## evolution: reviewing the agents' own roles and skills" not in prompt  # read on demand
+    assert "Skill assistant-capability-maintenance" in prompt and "# Writing skills" in prompt
     assert "[] does not prove" in prompt and "config fingerprints do not keep old role texts" in prompt
     evidence = (await kernel.evolution_context("p1"))["recent_agent_runs"]
     assert any(r["run_type"] == "pm_turn" and r["config_sha256"]
@@ -83,7 +97,7 @@ async def test_evolution_review_to_followups(kernel, sim, dispatcher, fake_harne
     records = await kernel.iterations("p1")
     assert sorted(r["kind"] for r in records) == ["review", "task"]          # the cancelled task and the review
     review = next(r for r in records if r["kind"] == "review")
-    assert "日报工具默认生成周报" in review["followups"] and review["source"] == "user"
+    assert "日报工具默认生成周报" in review["followups"] and review["source"] == ('schedule' if team == 'weekly' else 'user')
     assert next(r for r in records if r["kind"] == "task")["outcome"] == "stopped (cancelled_by_user)"
 
 

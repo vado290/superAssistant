@@ -221,17 +221,31 @@ async def schedule_jobs(kernel, now: datetime | None = None) -> list[str]:
     now = now or _now()
     queued = []
     async with kernel.db.tx() as c:
-        due = await all_rows(c, """SELECT * FROM core.jobs WHERE status='enabled' AND kind='job' AND next_at <= %s
-                                   ORDER BY next_at FOR UPDATE SKIP LOCKED""", (now,))
+        # Take project locks before job locks, in the same order as manifest and dispatch changes.
+        projects = await all_rows(c, """SELECT p.project_id FROM core.projects p WHERE EXISTS (
+            SELECT 1 FROM core.jobs j WHERE j.project_id=p.project_id AND j.status='enabled'
+            AND j.kind='job' AND j.next_at <= %s) ORDER BY p.project_id FOR UPDATE SKIP LOCKED""", (now,))
+        due = await all_rows(c, """SELECT * FROM core.jobs WHERE project_id=ANY(%s) AND status='enabled'
+            AND kind='job' AND next_at <= %s ORDER BY next_at FOR UPDATE SKIP LOCKED""",
+                             ([p['project_id'] for p in projects], now))
         for job in due:
-            planned = job["next_at"]
+            spec = job["spec"]
+            planned = schedule_time.latest_due(spec["schedule"], spec["timezone"], job["next_at"], now)
             busy = await one(c, """SELECT 1 FROM core.runs WHERE run_type='job' AND mutex_key=%s
                                    AND status IN ('queued','running','reconciling')""", (_mutex(job),))
             if busy:
                 await event(c, job["project_id"], "job_skipped", job_id=job["job_id"], planned_at=planned.isoformat(),
                             reason="previous run still going")
             else:
-                await _enqueue(c, job, planned, manual=False)
+                result = await _enqueue(c, job, planned, manual=False)
+                if reason := result.get('refused'):
+                    payload = dict(job_id=job['job_id'], planned_at=planned.isoformat(), reason=reason)
+                    recorded = await one(c, '''SELECT 1 FROM core.task_events WHERE project_id=%s
+                        AND kind='job_schedule_refused' AND payload @> %s LIMIT 1''',
+                                         (job['project_id'], Jsonb(payload)))
+                    if not recorded:
+                        await event(c, job['project_id'], 'job_schedule_refused', **payload)
+                    continue  # Keep this occurrence due until admission succeeds.
                 queued.append(job["job_id"])
             await c.execute("UPDATE core.jobs SET next_at=%s WHERE project_id=%s AND job_id=%s",
                             (next_at(job["spec"], now), job["project_id"], job["job_id"]))

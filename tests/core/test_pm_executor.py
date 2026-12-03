@@ -21,8 +21,8 @@ def dispatcher(kernel, kernel_settings, fake_harness, project_files):
     return d
 
 
-async def start_requirements_turn(kernel, sim, d, text="做一个日报工具"):
-    task_id = (await kernel.receive("p1", role="pm", text=text))["task_id"]
+async def start_requirements_turn(kernel, sim, d, text="做一个日报工具", *, user_id=None):
+    task_id = (await kernel.receive("p1", role="pm", text=text, user_id=user_id))["task_id"]
     d.scripts.add("supervisor:evaluate", next_step("requirements", "梳理日报需求"))
     await settle(d)
     await kernel.act("p1", (await sim.item("p1"))["item_id"], "execute")
@@ -421,3 +421,39 @@ async def test_only_build_turns_may_write_outside_the_kernel(monkeypatch, kernel
     assert seen["sandbox"] == sandbox
     assert seen["candidates"] is (stage == "build")
     assert bool(seen["tools"] & CANDIDATE_TOOLS) is (stage == "build")
+
+
+@pytest.mark.parametrize('mode', [True, 'markdown'])
+async def test_pm_memory_change_and_resume(kernel, sim, dispatcher, fake_harness, mode):
+    from psycopg.types.json import Jsonb
+    async with kernel.db.tx() as c:
+        await c.execute('UPDATE core.projects SET settings=settings || %s WHERE project_id=%s', (Jsonb({'role_memory':mode}), 'p1'))
+    task_id = await start_requirements_turn(kernel,sim,dispatcher)
+    lesson = 'Check weekly periods against the approved reporting calendar.'
+    candidate = {'action':'save','key':'weekly.check','body':lesson}
+    async def run_turn(proposal=None):
+        fake_harness.script('pm', {'outcome':'needs_input','summary':'Confirm reader','questions':[{'id':'q1','text':'Which reader?'}],
+            'document':None, **({'role_memory_proposal':proposal} if proposal else {})})
+        dispatcher.scripts.add('supervisor:evaluate',{'decision':'relay_pm_questions','message':'Confirm','questions':[{'id':'c1','text':'Which reader?','covers':['q1']}]})
+        await settle(dispatcher)
+        return fake_harness.calls[-1]
+    async def answer():
+        card = await sim.item('p1',task_id)
+        await kernel.act('p1',card['item_id'],'submit',{'answers':{'c1':'team'}})
+    async def approve():
+        card = next(i for i in (await kernel.card('p1'))['items'] if i['content'].get('decision')=='role_memory')
+        await kernel.act('p1',card['item_id'],'approve')
+    initial = await run_turn(candidate)
+    assert initial.physical_session_id is None and lesson not in initial.prompt
+    first_session = (await sim.task(task_id))['pm_session']['native_session_id']
+    await answer()
+    pending = await run_turn()
+    assert pending.physical_session_id == first_session and 'A resumed turn' in pending.prompt
+    await approve()
+    await answer()
+    fresh = await run_turn(dict(candidate,action='retire',body='Calendar replaced.'))
+    assert fresh.physical_session_id is None and lesson in fresh.prompt and 'team' in fresh.prompt
+    await approve()
+    await answer()
+    retired = await run_turn()
+    assert retired.physical_session_id is None and lesson not in retired.prompt

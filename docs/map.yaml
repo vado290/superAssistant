@@ -212,6 +212,12 @@ entries:
   kind: module
   purpose: 'Discord wiring for the core gateway: a thin layer over GatewayService
     (all logic lives there).'
+- path: src/assistant_kernel/core/gateway/card_details.py
+  kind: module
+  purpose: Resolve the document or candidate revision displayed on a Supervisor card.
+- path: src/assistant_kernel/core/gateway/run_activity.py
+  kind: module
+  purpose: Summarize project run activity for Discord.
 - path: src/assistant_kernel/core/gateway/render.py
   kind: module
   purpose: Pure rendering of card items into channel messages (text, buttons, answer-modal
@@ -434,3 +440,31 @@ entries:
 - path: tests/core/test_model_operation.py
   kind: test
   purpose: Model consultation approval, active task preservation and secret setup resume
+
+- path: src/assistant_kernel/core/personnel.py
+  kind: module
+  purpose: Preview and apply version-bound team enrollment and staffing decisions under the project lock.
+- path: src/assistant_kernel/core/profile.py
+  kind: module
+  purpose: Project per-user summaries from project-local Markdown profile observations.
+- path: src/assistant_kernel/core/role_memory.py
+  kind: module
+  purpose: Bind role lessons to approved runs and render per-role Markdown archives.
+- path: tests/core/test_role_memory.py
+  kind: test
+  purpose: Verify role lesson approval, withdrawal, isolation and Markdown projection.
+- path: src/assistant_kernel/core/role_versions.py
+  kind: module
+  purpose: Preserve and load approved role configuration snapshots independently of pending edits.
+- path: src/assistant_kernel/core/stage_roles.py
+  kind: module
+  purpose: Bind formal stage assignments and validate their receipts against approved evidence.
+- path: src/assistant_kernel/core/team_mode.py
+  kind: module
+  purpose: Drain a team and switch dispatch modes while preserving queued work and prior receipts.
+- path: src/assistant_kernel/core/writer_handoff.py
+  kind: module
+  purpose: Verify native writer exit and workspace changes before releasing a revoked workspace.
+- path: src/assistant_kernel/model_providers/bailian_tts.py
+  kind: module
+  purpose: Implement the Bailian text-to-speech provider adapter.

@@ -10,12 +10,12 @@ from assistant_kernel.core.executors.pm import execute_pm
 from .sim import next_step, pm, report
 
 
-async def start_operation(kernel, goal="Analyze project data"):
+async def start_operation(kernel, goal="Analyze project data", **origin):
     kernel.triage = True
     async with kernel.db.tx() as c:
         await c.execute("UPDATE core.projects SET settings=settings || %s WHERE project_id='p1'",
                         (Jsonb({"operation_execution": True}),))
-    received = await kernel.receive("p1", role="pm", text=goal)
+    received = await kernel.receive("p1", role="pm", text=goal, **origin)
     run = await kernel.claim("worker", run_types=("triage",))
     await kernel.complete(run, {"decision": "start_task", "goal": goal, "execution_mode": "operation"})
     async with kernel.db.tx() as c:

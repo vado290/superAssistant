@@ -188,7 +188,7 @@ async def test_harness_passes_images_in_both_modes(tmp_path, monkeypatch, sessio
     captured = {}
     async def fake_process(*command, **kwargs):
         captured["command"] = command
-        return 0, b'{"type":"thread.started","thread_id":"s"}\n{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n{"type":"turn.completed","usage":{"input_tokens":10}}\n', b"", None
+        return 0, json.dumps({"type":"thread.started","thread_id":session or "s"}).encode() + b'\n{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n{"type":"turn.completed","usage":{"input_tokens":10}}\n', b"", None
     async def models(_):
         return ({"slug": "vision", "input_modalities": ["text", "image"]},)
     async def configured(*args, **kwargs):

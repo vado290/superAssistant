@@ -191,6 +191,30 @@ async def test_only_projects_with_the_capability_create_projects(kernel, sim, di
     assert (await sim.item("p1", task_id))["content"]["decision"] == "run_failed"
 
 
+@pytest.mark.parametrize("source", ["kernel", "chief-of-staff"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_bootstrap_keeps_public_or_approved_team_section(tmp_path, source, custom):
+    from assistant_kernel.config import KernelSettings
+    from assistant_kernel.core.executors.bootstrap import TEMPLATE, drop_section
+
+    settings = KernelSettings.from_environment().model_copy(update={"data_root": tmp_path})
+    draft = drop_section(CHARTER, "profile")
+    title = "Team responsibilities"
+    if custom:
+        draft += f"\n\n## {title}\nApproved local responsibilities.\n"
+    spec = rules.charter_spec(draft)
+    document = write_document(settings, source, "t1", "r1", "task_contract", {"markdown": draft}, "pm")
+    spec.update(source_project=source, task_id="t1", charter=document)
+    write_project_files(settings, spec)
+    write_project_files(settings, spec)
+    charter = (tmp_path / "vaults" / spec["project_id"] / "knowledge" / "charter.md").read_text("utf-8")
+    expected = ("Approved local responsibilities." if custom else
+                skills.section_text((TEMPLATE / "knowledge" / "charter.md").read_text("utf-8"), title))
+    assert expected and skills.section_text(charter, title) == expected
+    assert charter.splitlines().count(f"## {title}") == 1
+    assert skills.section_text(charter, "purpose") == skills.section_text(draft, "purpose")
+
+
 def test_charter_parameters():
     spec = rules.charter_spec(CHARTER)
     assert spec["project_id"] == "sales-report" and spec["share_with_kernel"] == "improvements"

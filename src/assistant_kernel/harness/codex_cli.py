@@ -4,6 +4,7 @@ import json
 import hashlib
 import os
 import re
+import tomli
 import uuid
 import asyncio
 from datetime import datetime, timezone
@@ -58,6 +59,13 @@ class CodexCliHarness:
         self.timeout_seconds = timeout_seconds
         self.model_catalog = CodexModelCatalog(codex_binary)
 
+    def session_available(self, project_id, native_id):
+        """Check local rollout presence before submitting a resume request."""
+        if not re.fullmatch(r'[a-zA-Z0-9-]{1,128}', native_id):
+            return False
+        root = self.runtime_manager.describe(project_id).codex_home / 'sessions'
+        return any(p.is_file() for p in root.rglob(f'*-{native_id}.jsonl'))
+
     async def resolve_model_profile(
         self,
         *,
@@ -105,6 +113,7 @@ class CodexCliHarness:
         if multi_agent_enabled:
             runtime_overrides.extend(['-c',f'agents.max_concurrent_threads_per_session={request.max_concurrent_subagents}'])
         profile_overrides: list[str] = []
+        uses_permissions = bool(request.permission_profile or request.generation_workspace_only or request.sandbox == 'read-only')
         if request.sandbox == 'danger-full-access':
             if request.permission_profile:
                 raise ValueError('shared Project agreement cannot use a per-Run directory permission profile')
@@ -114,18 +123,33 @@ class CodexCliHarness:
         runtime_overrides.extend(['-c','shell_environment_policy.inherit="core"'])
         for name in ['POSTGRES_*','ASSISTANT_*','KERNEL_SCOPE_*','RAG_ENV_FILE']:
             runtime_overrides.extend(['-c','shell_environment_policy.filters.'+json.dumps(name)+'="exclude"'])
-        if request.permission_profile:
+        if request.generation_workspace_only:
+            if request.permission_profile or request.writable_roots or request.scoped_tools or request.sandbox not in ('read-only','workspace-write'):
+                raise ValueError('Generation-bound work requires a single local permission boundary')
+            access = 'write' if request.sandbox == 'workspace-write' else 'read'
+            runtime_overrides.extend(['-c', 'default_permissions="kernel_generation"',
+                '-c', 'permissions.kernel_generation.filesystem={ ":minimal"="read", '
+                + json.dumps(str(request.cwd)) + '=' + json.dumps(access) + ' }',
+                '-c', 'permissions.kernel_generation.network.enabled=true', '-c', 'approval_policy="never"'])
+        elif request.permission_profile:
             if not re.fullmatch(r"kernel_run_[A-Za-z0-9_]+", request.permission_profile):
                 raise ValueError("invalid pinned Codex permission profile")
             profile_path = codex_home / f"{request.permission_profile}.config.toml"
-            if not profile_path.is_file() or hashlib.sha256(profile_path.read_bytes()).hexdigest() != request.permission_profile_sha256:
+            policy = profile_path.read_bytes() if profile_path.is_file() else b''
+            if not policy or hashlib.sha256(policy).hexdigest() != request.permission_profile_sha256:
                 raise ValueError("pinned Codex permission profile is missing or changed")
             # `exec resume` rejects `-p`; the profile belongs to `exec` and
             # must appear before the `resume` subcommand on both turns.
             profile_overrides = ["-p", request.permission_profile]
+            name = tomli.loads(policy.decode('utf-8'))['default_permissions']
+            runtime_overrides.extend(['-c', f'permissions.{json.dumps(name)}.network.enabled=true'])
+        elif request.sandbox == 'read-only':
+            runtime_overrides.extend(['-c', 'default_permissions="kernel_readonly"',
+                '-c', 'permissions.kernel_readonly.filesystem={ ":root"="read" }',
+                '-c', 'permissions.kernel_readonly.network.enabled=true'])
         elif request.sandbox == "workspace-write":
             runtime_overrides.extend([
-                "-c", f"sandbox_workspace_write.network_access={'false' if request.bounded_workspace else 'true'}",
+                "-c", "sandbox_workspace_write.network_access=true",
                 *(["-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
                    "-c", "sandbox_workspace_write.exclude_slash_tmp=true", "-c", 'approval_policy="never"']
                   if request.bounded_workspace else []),
@@ -180,13 +204,16 @@ class CodexCliHarness:
                 self.codex_binary,
                 "exec",
                 *profile_overrides,
+                # A resumed thread otherwise inherits its previous sandbox cwd.
+                "-C",
+                str(request.cwd),
                 "resume",
                 *runtime_overrides,
                 *scoped_overrides,
                 "--json",
                 "--skip-git-repo-check",
             ]
-            if not request.permission_profile:
+            if not uses_permissions:
                 command.extend(["-c", f'sandbox_mode="{request.sandbox}"'])
             if request.model:
                 command.extend(["-m", request.model])
@@ -207,7 +234,7 @@ class CodexCliHarness:
             ]
             if request.ephemeral:
                 command.insert(2, "--ephemeral")
-            if not request.permission_profile:
+            if not uses_permissions:
                 command[2:2] = ["--sandbox", request.sandbox, *writable_root_args]
             if request.model:
                 command.extend(["-m", request.model])
@@ -239,6 +266,7 @@ class CodexCliHarness:
                     "skill_discovery": {"selected": list(request.selected_skill_paths), "disabled": list(request.disabled_skill_paths),
                                         "body_reads": "not_observed", "usage": "not_inferred_from_selection"},
                     "bounded_workspace": request.bounded_workspace,
+                    "network_access": True,
                     **({"images": [{"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                                    for path in request.image_paths]} if request.image_paths else {}),
                 },
@@ -277,7 +305,7 @@ class CodexCliHarness:
             if any(not set(r.get('exposed',[])) <= permitted for r in mcp_receipts):
                 raise PermissionError('Kernel tool server exposed tools outside the fixed selection')
         content = stdout.decode("utf-8", "replace")
-        parsed = self.parse_jsonl(content)
+        parsed = self.parse_jsonl(content, expected_thread=request.physical_session_id)
         native_usage = self.read_native_context_usage(
             codex_home, parsed.physical_session_id
         )
@@ -357,7 +385,7 @@ class CodexCliHarness:
         )
 
     @staticmethod
-    def parse_jsonl(content: str) -> CodexTurnResult:
+    def parse_jsonl(content: str, *, expected_thread: str | None = None) -> CodexTurnResult:
         events = [json.loads(line) for line in content.splitlines() if line.strip()]
         session_id = ""
         usage = TurnUsage(input_tokens=0)
@@ -366,7 +394,12 @@ class CodexCliHarness:
         for event in events:
             event_type = event.get("type")
             if event_type == "thread.started":
-                session_id = str(event.get("thread_id") or event.get("thread", {}).get("id") or "")
+                reported = str(event.get("thread_id") or event.get("thread", {}).get("id") or "")
+                if not reported or (session_id and reported != session_id):
+                    raise ValueError("Codex reported an ambiguous native thread identity")
+                if expected_thread and reported != expected_thread:
+                    raise ValueError("Codex resume returned a different native thread")
+                session_id = reported
             elif event_type == "turn.completed":
                 completed = True
                 raw = event.get("usage") or {}

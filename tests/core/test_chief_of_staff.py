@@ -282,6 +282,9 @@ def test_cos_skill_is_installed_only_in_cos_projects(tmp_path):
     for agent in ("pm", "supervisor"):
         assert not (skills.agent_skill_dir(ordinary, agent) / "assistant-chief-of-staff").exists()
         assert (skills.agent_skill_dir(cos, agent) / "assistant-chief-of-staff" / "SKILL.md").is_file()
+    first = skills.sync_templates(ordinary, frozenset(), "next")["installed"]
+    assert all("assistant-chief-of-staff" not in name for name in first)
+    assert not list(ordinary.rglob("assistant-chief-of-staff"))
     assert skills.sync_templates(ordinary, frozenset(), "next")["installed"] == []
     synced = tmp_path / "synced-cos"
     skills.install_templates(synced, frozenset())

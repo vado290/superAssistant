@@ -8,7 +8,7 @@ from typing import Any
 from assistant_kernel.core import drafts, gitdelivery, grants, i18n, iterlog, rules, operations
 from assistant_kernel.core.drafts import DOCUMENT_STAGE, STAGE_DOCUMENT
 from assistant_kernel.core.executors.common import (
-    BRIEF_HEADING, CANDIDATE_TOOLS, DOMAIN_BRIEF, MVP_TOOLS, PROFILE_HEADING, USER_PROFILE, call_for_json, capabilities, charter,
+    BRIEF_HEADING, CANDIDATE_TOOLS, DOMAIN_BRIEF, MVP_TOOLS, PROFILE_HEADING, current_profile, call_for_json, capabilities, charter,
     document_sections, knowledge_text, load_agent, project_map, prompt_text, write_document,
 )
 from assistant_kernel.core.executors.digest import evolution_material
@@ -84,11 +84,12 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     code = await asyncio.to_thread(gitdelivery.config, settings, run["project_id"])   # None: file delivery
     in_worktree = bool(code) and stage in ("build", "review")   # then Codex cannot find the PM's skills itself
     config = await asyncio.to_thread(load_agent, settings, run["project_id"], "pm", stage=matched,
-                                     task_kind=task["kind"], native=not in_worktree,
+                                     task_kind=task["kind"], native=not (in_worktree or (operations.active(task) and stage == 'operate')),
                                      project_kind=await kernel.project_kind(run["project_id"]))
     inputs = await kernel.turn_inputs(run)
     project_charter = await asyncio.to_thread(charter, settings, run["project_id"])
-    profile = await asyncio.to_thread(knowledge_text, settings, run["project_id"], USER_PROFILE)
+    source = await kernel.get_message(task["source_message_id"]) if task.get("source_message_id") else None
+    profile = await asyncio.to_thread(current_profile, settings, run["project_id"], source)
     brief = await asyncio.to_thread(knowledge_text, settings, run["project_id"], DOMAIN_BRIEF) \
         if matched in BRIEF_STAGES else ""
     digest = await evolution_material(kernel, settings, run["project_id"], run=run) if task["kind"] == "evolution" else ""
@@ -96,7 +97,14 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     session_id = None if run_input.get("fresh_session", True) else task["pm_session"].get("native_session_id")
     if operations.active(task) and stage == "operate":
         session_id = None  # each analysis invocation has a distinct writable root
-    if operations.active(task) and session_id and task["pm_session"].get("config_sha256") != config.config_sha256:
+    from assistant_kernel.core import role_memory
+    memory_sha, memory_text = await role_memory.snapshot(kernel, run['project_id'], 'pm')
+    if (task['pm_session'].get('seen') or {}).get('role_memory', '') != memory_sha:
+        session_id = None
+    if session_id and task["pm_session"].get("config_sha256") != config.config_sha256:
+        session_id = None
+    probe = getattr(ctx.services.get('harness'), 'session_available', None)
+    if session_id and probe and not await asyncio.to_thread(probe, run['project_id'], session_id):
         session_id = None
     stage_kind = drafts.primary(stage, task)
     for kind in drafts.editable(stage, task):   # a new session starts from the current revision; a resumed one keeps edits
@@ -136,7 +144,7 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
                       if workspace and in_worktree else "")
     context = [
         *([("charter", drafts.text_sha(project_charter), "## Project charter\n\n" + project_charter)] if project_charter else []),
-        *([("profile", drafts.text_sha(profile), PROFILE_HEADING + profile)] if profile else []),
+        ("profile", drafts.text_sha(profile), PROFILE_HEADING + (profile or "(no current user observations)")),
         *([("brief", drafts.text_sha(brief), BRIEF_HEADING + brief)] if brief else []),
         ("config", config.config_sha256, "\n\n".join(["## Your role in this project\n\n" + config.role_text,
                                                       *([config.skills_text] if config.skills_text else [])])),
@@ -148,6 +156,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
         *([("map", drafts.text_sha(map_text), map_text)] if map_text else []),
         *([("workspace", drafts.text_sha(workspace_text), workspace_text)] if workspace_text else []),
     ]
+    if memory_text:
+        context.append(('role_memory', memory_sha, memory_text))
     fixed_keys = {"config", "bootstrap", "runtime"}
     context = [part for part in context if part[0] in fixed_keys] + [part for part in context if part[0] not in fixed_keys]
     documents = await asyncio.to_thread(document_sections, settings, task)
@@ -160,7 +170,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
         output += "\n\n" + prompt_text("pm-operation")
         if analysis:
             context.append(("operation_workspace", drafts.text_sha(str(workspace)),
-                            f"## Invocation analysis output\nOnly `{workspace}` is writable. Network is disabled. "
+                            f"## Invocation analysis output\nOnly `{workspace}` is writable. Public network access is available when needed. "
+                            "Public endpoints do not require project credentials. Private account endpoints require an explicitly authorized credential tool. "
                             "Write analysis scripts, intermediate data and reports here. Use Kernel readers for inputs. "
                             "Earlier invocation outputs remain readable through their references; never edit them.\n"
                             "Prior outputs (including incomplete attempts; verify before using):\n" +
@@ -185,7 +196,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     parsed, model_result = await call_for_json(
         ctx, run, config, prompt, task_id=task_id, stage=stage, session_id=session_id,
         tools=tools, sandbox=sandbox, candidates=candidates,
-        subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task) else 0, cwd=workspace, images=images, bounded_workspace=operations.active(task),
+        subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task) else 0, cwd=workspace, images=images,
+        bounded_workspace=operations.active(task),
         stable_prefix=None if session_id else "\n\n".join([
             f"# Project {run['project_id']} · PM turn ({STAGE_NAMES.get(matched, matched)})", output,
             *(text for key, _, text in context if key in fixed_keys)]))
@@ -212,6 +224,7 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
                 "model_metadata": model_result.metadata}
     proposal = parsed.get("route") if cos_handoff and parsed.get("outcome") == "completed" else None
     result = {**({"route": proposal} if proposal else {}), "outcome": parsed.get("outcome"), "summary": str(parsed.get("summary") or ""),
+              **({'role_memory_sha': memory_sha, 'role_memory_proposal': role_memory.proposal(parsed.get('role_memory_proposal'))} if memory_sha else {}),
               "_capabilities": ["routing"] if cos_handoff else [],
               "_cos_handoff_status": ("No handoff submitted. Nothing has been sent." if cos_handoff else "Routing is disabled for this project.") if is_cos else None,
               "questions": parsed.get("questions") or [], "session_id": model_result.physical_session_id,

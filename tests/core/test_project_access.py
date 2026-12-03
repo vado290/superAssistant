@@ -513,7 +513,7 @@ def test_cos_inherits_current_operation_templates_and_preserves_custom_copy(tmp_
     vault = tmp_path / "cos"
     skills.install_templates(vault, frozenset())
     selected = skills.select(vault, tmp_path, role="pm", stage="evolution", task_kind="evolution")
-    operation = next(s for s in selected.always if s.name == "assistant-operation")
+    operation = next(s for s in selected.on_demand if s.name == "assistant-operation")
     operation_version = skills.parse(templates / 'assistant-operation' / 'SKILL.md').version
     evolution_version = skills.parse(templates / 'assistant-evolution-review' / 'SKILL.md').version
     assert operation.version == operation_version and "CoS methods" in operation.body

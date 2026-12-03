@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 
 from assistant_kernel.core.executors.common import (
-    PROFILE_HEADING, OPERATION_READ_ONLY_TOOLS, READ_ONLY_TOOLS, USER_PROFILE, call_for_json, capabilities, charter, knowledge_text, load_agent,
+    PROFILE_HEADING, OPERATION_READ_ONLY_TOOLS, READ_ONLY_TOOLS, current_profile, call_for_json, capabilities, charter, load_agent,
     project_catalog_for_run, prompt_text,
 )
 from assistant_kernel.core.executors.supervisor import CATALOG_HEADING, render_messages
@@ -29,7 +29,7 @@ async def execute_triage(run: dict[str, Any], ctx) -> dict[str, Any]:
     project_charter = await asyncio.to_thread(charter, settings, project_id)
     if project_charter:
         stable_sections.append("## Project charter\n\n" + project_charter)
-    profile = await asyncio.to_thread(knowledge_text, settings, project_id, USER_PROFILE)
+    profile = await asyncio.to_thread(current_profile, settings, project_id, message)
     if profile:
         stable_sections.append(PROFILE_HEADING + profile)
     stable_sections.append("## Your role in this project\n\n" + config.role_text)
@@ -54,6 +54,14 @@ async def execute_triage(run: dict[str, Any], ctx) -> dict[str, Any]:
     async with kernel.db.tx() as c:
         enabled = await machine.operation_enabled(c, project_id)
     sections.append(f"## Kernel operation_execution: {'enabled' if enabled else 'disabled'}")
+    directory = await kernel.staff_directory(project_id)
+    if directory:
+        import json
+        sections.append('Current approved team (mutable Kernel records): ' + json.dumps(directory, ensure_ascii=False, default=str)
+                        + '\nFor a new specialist question return decision ask_staff with ask_staff {role_id, question}. '
+                        'Supply only a shareable, self-contained brief. For a sustained unmet duty return decision staff_gap '
+                        'with staff_gap {role_id, duties, reason, first_task, acceptance, required_skills}. Compare existing staff first. '
+                        'Kernel sends the PM draft to the independent Supervisor for review. Do not claim an appointment.')
     sections.append("## Recent conversation\n\n" + render_messages(await kernel.recent_messages(project_id)))
     if task:   # daily operations: the project is busy with this task (machine.user_input)
         sections.append(f"## The task the project is working on\n\n- Goal: {task['goal']}\n"

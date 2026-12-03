@@ -22,7 +22,7 @@ AUTH_SYNC_SECONDS = 20   # how soon a login refreshed during a model call reache
 MVP_TOOLS = frozenset({
     "get_authorized_workspace", "list_authorized_tree", "read_authorized_file",
     "write_candidate_file", "delete_candidate_file",
-    "read_project_document", "list_recent_history",
+    "read_project_document", "list_recent_history", "read_task_candidate",
     "vault_list", "vault_read_text",
     "volcengine_model_status", "volcengine_generate", "volcengine_ocr",
     "read_task_document", "edit_task_document", "list_iterations", "map_lookup", "list_credentials",
@@ -37,8 +37,8 @@ DOCUMENT_TOOLS = frozenset({"read_task_document", "edit_task_document"})
 # Platform tools every model turn gets (among those its executor offers) whatever the project's own tool list says:
 # the initialising tool (every other tool needs it called first), recent conversation, the change stream (ROUND4),
 # the map and the credentials (ROUND5). An empty tool list (Supervisor) therefore means "platform tools only".
-PLATFORM_TOOLS = DOCUMENT_TOOLS | PROJECT_ACCESS_TOOLS | {"get_authorized_workspace", "list_recent_history", "list_iterations", "map_lookup",
-                                   "list_credentials", "get_credential", "list_skill_updates",
+PLATFORM_TOOLS = DOCUMENT_TOOLS | PROJECT_ACCESS_TOOLS | {"read_task_candidate", "get_authorized_workspace", "list_recent_history", "list_iterations", "map_lookup",
+                                   "list_credentials", "list_skill_updates",
                                    "host_capabilities", "host_submit", "host_status", "kernel_model_catalog", "kernel_model_preflight"}
 READ_ONLY_TOOLS = MVP_TOOLS - CANDIDATE_TOOLS - DOCUMENT_TOOLS - {"volcengine_generate", "volcengine_ocr", "kernel_model_call", "kernel_model_preflight"}
 OPERATION_READ_ONLY_TOOLS = READ_ONLY_TOOLS - {"host_submit", "host_status", "get_credential"}
@@ -90,7 +90,7 @@ def load_agent(settings, project_id: str, role: str, *, stage: str | None = None
                                project_id=project_id, stage=stage, purpose=purpose)
     return AgentConfig(**{**config.__dict__, "skills_text": skills_text,
                           "skill_labels": tuple(selection.labels),
-                          "config_sha256": skill_rules.digest(files + selection.files),
+                          "config_sha256": skill_rules.digest([*files, *selection.files]),
                           "selected_skill_paths": tuple(str(p) for p in selection.files if p.name == "SKILL.md"),
                           "disabled_skill_paths": tuple(str(s.path) for s in skill_rules.project_skills(vault)
                                                         if s.path not in selection.files)})
@@ -115,11 +115,11 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
 
 
 def write_document(settings, project_id: str, task_id: str, run_id: str, kind: str,
-                   payload: dict[str, Any], actor: str) -> dict[str, Any]:
+                   payload: dict[str, Any], actor: str, *, actor_id: str | None = None) -> dict[str, Any]:
     ref = TaskDocumentService(settings).write_revision(
         project_id=project_id, task_id=task_id, document_kind=kind.replace("_", "-"),
         document_schema=f"core-{kind.replace('_', '-')}.v1", payload=payload, status="submitted",
-        actor_type=actor, actor_id=actor, run_id=run_id, reason=f"{kind} submitted in run {run_id}")
+        actor_type=actor, actor_id=actor_id or actor, run_id=run_id, reason=f"{kind} submitted in run {run_id}")
     return {"kind": kind, "sha256": ref["sha256"], "uri": ref["uri"], "ref": ref}
 
 
@@ -130,8 +130,7 @@ def read_document(settings, project_id: str, document: dict[str, Any]) -> str:
 
 USER_PROFILE = "user-profile.md"    # per project, one section per user; Kernel appends on requirements approval
 DOMAIN_BRIEF = "domain-brief.md"    # the latest approved industry research
-PROFILE_HEADING = ("## User profile (built up in this project; [inferred] items are not confirmed by the user, and the "
-                   "user's corrections win)\n\n")
+PROFILE_HEADING = "## Current user profile (project-local working summary, user corrections take precedence)\n\n"
 BRIEF_HEADING = "## Industry brief (knowledge/domain-brief.md; mind its dates and validity)\n\n"
 
 
@@ -139,6 +138,13 @@ def knowledge_text(settings, project_id: str, name: str) -> str:
     """A file under the project's knowledge/ folder; empty when it does not exist."""
     path = ProjectRuntimeManager(settings.data_root).ensure(project_id).vault_root / "knowledge" / name
     return path.read_text("utf-8").strip() if path.is_file() else ""
+
+
+def current_profile(settings, project_id, message):
+    from assistant_kernel.core.profile import summary
+    if not message or message.get("project_id") != project_id or not message.get("user_id"):
+        return ""
+    return summary(knowledge_text(settings, project_id, USER_PROFILE), message["user_id"])
 
 
 def project_map(settings, project_id: str) -> tuple[str, str]:
@@ -156,16 +162,12 @@ BACKGROUND_TITLE = "archive"   # heading key (any language's heading is found, R
 
 
 def charter(settings, project_id: str) -> str:
-    """The project charter as every agent reads it: knowledge/charter.md followed by its background archive.
-    Since 0.45.6 the archive is its own file, knowledge/background.md (Kernel appends to it), so the charter file holds
-    only the project's definition and can be shared; readers still find the archive as the charter's section.
-    Empty when the project has neither."""
+    """Project definition. Dated archive material stays available by explicit lookup."""
     text = knowledge_text(settings, project_id, "charter.md")
-    background = knowledge_text(settings, project_id, "background.md")
-    if background:
-        body = background.split("\n", 1)[1].strip() if background.startswith("# ") else background   # drop its title
-        text = (text + "\n\n" if text else "") + \
-            f"## {i18n.heading(BACKGROUND_TITLE)} (appended by Kernel, knowledge/background.md)\n\n{body}"
+    lines = text.splitlines()
+    legacy = skill_rules.section_bounds(lines, BACKGROUND_TITLE)
+    if legacy:
+        text = "\n".join(lines[:legacy[0]] + lines[legacy[2]:]).strip()
     return text
 
 
@@ -288,7 +290,8 @@ async def call_model(ctx, run: dict[str, Any], config: AgentConfig, prompt: str,
                      task_id: str | None, stage: str | None, session_id: str | None,
                      tools: frozenset[str], sandbox: str, candidates: bool = False,
                       subagents: int = 0, cwd: Path | None = None, images: tuple[dict, ...] = (),
-                      stable_prefix: str | None = None, bounded_workspace: bool = False) -> AgentTurnResult:
+                      stable_prefix: str | None = None, bounded_workspace: bool = False,
+                      strict_job_tools: bool = False) -> AgentTurnResult:
     """One Codex invocation with the project's model settings and the scoped Kernel tools."""
     settings, harness = ctx.services["settings"], ctx.services["harness"]
     project_id = run["project_id"]
@@ -312,7 +315,18 @@ async def call_model(ctx, run: dict[str, Any], config: AgentConfig, prompt: str,
         tools = tools | (PROJECT_ACCESS_TOOLS - {"request_project_access"} if bounded_workspace else PROJECT_ACCESS_TOOLS)
     if stage != "build":
         tools = tools - {"kernel_model_preflight"}
+    if strict_job_tools:
+        tools = tools.intersection(config.allowed_tools, OPERATION_READ_ONLY_TOOLS)
     allowed = effective_tools(tools, config.allowed_tools)
+    prompt += (f"\n\n## Kernel runtime\nProject `{project_id}`, role `{config.agent_id}`, "
+               f"run `{run['run_id']}`, task `{task_id or 'none'}`, stage `{stage or 'none'}`, "
+               f"sandbox `{sandbox}`. Kernel manages scheduling, approvals, records and delivery. "
+               f"Scoped Kernel tools: {', '.join(allowed) or 'none'}. Use map_lookup when available "
+               "to locate project artifacts. Follow this turn's output contract.")
+    if subagents:
+        prompt += (" For every delegated assignment copy the project, task, stage, permitted actions, "
+                   "evidence locations and expected result into the brief. The child returns findings "
+                   "and blockers to the parent PM; delegated authority cannot exceed this turn's scope.")
     model, effort, window, compact = config.model, config.reasoning_effort, None, None
     if hasattr(harness, "resolve_model_profile"):
         profile = await harness.resolve_model_profile(

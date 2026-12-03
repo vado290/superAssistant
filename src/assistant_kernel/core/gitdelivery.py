@@ -126,12 +126,20 @@ def validate(cfg: dict[str, Any], task_id: str, sha: str) -> tuple[bool, str]:
     return done.returncode == 0, f"{summary}\nTest command `{cfg['test_command']}` {verdict}:\n{output}"
 
 
-def fast_forward(cfg: dict[str, Any], sha: str) -> list[str]:
+def release_paths(cfg: dict[str, Any], base: str, sha: str) -> list[str]:
+    output = subprocess.run(['git', 'diff', '--no-renames', '--name-only', '-z', base, sha, '--'],
+                            cwd=cfg['repo'], capture_output=True, check=True, timeout=120).stdout
+    return [name.decode('utf-8') for name in output.split(b'\0') if name]
+
+
+def fast_forward(cfg: dict[str, Any], sha: str, *, expected_base: str | None = None) -> list[str]:
     """Move main to the approved commit (fast-forward only). A checked-out main is moved only when its working copy
     is clean; anything else is refused so nobody's local work is touched."""
-    files = changed_files(cfg, sha)
     repo, main = cfg["repo"], cfg["main"]
     old = git("rev-parse", main, cwd=repo)
+    if expected_base is not None and old != expected_base:
+        raise GitError('release branch moved after the release intent was recorded')
+    files = release_paths(cfg, old, sha)
     try:
         git("merge-base", "--is-ancestor", old, sha, cwd=repo)
     except GitError as exc:

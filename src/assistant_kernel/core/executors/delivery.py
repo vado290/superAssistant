@@ -35,6 +35,75 @@ def _validation_policy(settings, project_id: str) -> dict[str, Any]:
     return dict((data or {}).get("validation_policy") or {"required_scopes": ["structure"]})
 
 
+def role_target_inputs(settings, task):
+    """Only the text targets named on the user's execution card can enter this shared turn."""
+    from assistant_kernel.core import operations
+    from assistant_kernel.services.workspace_scope import WorkspaceScopeService
+    project = task['project_id']
+    if gitdelivery.config(settings, project):
+        raise ValueError('Use the existing Git worktree delivery for repository changes')
+    targets = task['documents']['operation_authority']['scope']['targets']
+    operations.check_targets(task, targets)
+    service = WorkspaceScopeService(settings)
+    roots = service.resolve(project, str(task['task_id']), None)
+    result = []
+    total = 0
+    for path in targets:
+        _, file, _ = service.resolve_uri(roots, 'workspace://project/' + path)
+        if file.exists():
+            total += file.stat().st_size
+            if total > 262144 or not file.is_file():
+                raise ValueError('The selected files exceed the text delegation limit')
+            raw = file.read_bytes()
+            result.append({'path': path, 'text': raw.decode('utf-8'), 'sha256': hashlib.sha256(raw).hexdigest()})
+        else:
+            result.append({'path': path, 'text': None, 'sha256': None})
+    return result
+
+
+def register_role_candidate(settings, task, run, result):
+    from assistant_kernel.core import iterlog, operations
+    from assistant_kernel.core.executors.common import write_document
+    from assistant_kernel.services.workspace_scope import WorkspaceScopeService
+    from assistant_kernel.services.candidate_bundle import CandidateBundleService
+    assignment = run['input']['role_assignment']
+    changes = result.get('changes')
+    if not isinstance(changes, list) or not changes or any(not isinstance(x, dict) for x in changes):
+        raise ValueError('Employee must submit a nonempty list of text changes')
+    paths = [x.get('path') for x in changes]
+    operations.check_targets(task, paths)
+    current = role_target_inputs(settings, task)
+    if current != assignment['files'] or len(paths) != len(set(paths)):
+        raise ValueError('The approved text inputs changed or a target repeats')
+    by_path = {x['path']: x for x in current}
+    for x in changes:
+        base = by_path[x['path']]
+        if ('expected_sha256' not in x or x['expected_sha256'] != base['sha256']
+                or not isinstance(x.get('content'), str) or x['content'] == base['text']):
+            raise ValueError('Invalid candidate baseline or unchanged text')
+    service = WorkspaceScopeService(settings)
+    project, tid = task['project_id'], str(task['task_id'])
+    roots = service.resolve(project, tid, None, candidate_enabled=True)
+    candidate = next(r.path for r in roots if r.key == 'candidate')
+    listing = candidate / 'manifest.json'
+    if listing.exists():
+        previous = json.loads(listing.read_text('utf-8'))['files']
+        if any(x['target_uri'] not in {'workspace://project/' + p for p in paths} for x in previous):
+            raise ValueError('Previous candidate contains other targets; PM must reconcile it first')
+    for change in changes:
+        service.write_candidate(roots, 'workspace://project/' + change['path'], change['content'],
+                                change['expected_sha256'], 'absent' if change['expected_sha256'] is None else 'present')
+    bundle = CandidateBundleService(settings).seal(project, tid)
+    report = write_document(settings, project, tid, str(run['run_id']), 'implementation_report',
+                            {'markdown': result['summary'], 'author_role': assignment['role_id'],
+                             'assignment_run': str(run['run_id'])}, 'project_role', actor_id=assignment['role_id'])
+    try:
+        report['iteration'] = iterlog.parse_record(result['summary'])
+    except ValueError as exc:
+        report['iteration_error'] = str(exc)
+    return {**report, 'bundle_sha': bundle['bundle_sha256'], 'role_id': assignment['role_id']}
+
+
 def operation_changes(settings, project_id, task_id, code=None, bundle_sha=None):
     if bundle_sha and bundle_sha.startswith(NO_FILES):
         return []
@@ -146,6 +215,8 @@ def check_map(settings, project_id: str, task_id: str) -> list[str]:
     targets = candidate_targets(settings, project_id, task_id)
     written = {path for path, operation in targets.items() if operation in ("create", "update")}
     deleted = {path for path, operation in targets.items() if operation == "delete"}
+    if MAP_FILE in deleted:
+        return [f"cannot delete the required project map: {MAP_FILE}"]
     source = (vault / "runs" / task_id / "candidate" / "project" / MAP_FILE) if MAP_FILE in written else vault / MAP_FILE
     try:
         entries = projectmap.load(source)
@@ -275,7 +346,14 @@ async def _publish(run: dict[str, Any], ctx) -> dict[str, Any]:
     if bundle_sha.startswith(gitdelivery.PREFIX):   # code delivery: main fast-forwards to the approved commit
         code = gitdelivery.config(settings, project_id)
         try:
-            files = await _joined_worker(ctx, gitdelivery.fast_forward, code, bundle_sha[len(gitdelivery.PREFIX):])
+            sha = bundle_sha[len(gitdelivery.PREFIX):]
+            task = await ctx.kernel.get_task(run['task_id'])
+            base = await asyncio.to_thread(gitdelivery.git, 'rev-parse', code['main'], cwd=code['repo'])
+            paths = await asyncio.to_thread(gitdelivery.release_paths, code, base, sha)
+            await ctx.kernel.pin_git_release(run, {'project_id': project_id, 'task_id': task_id,
+                'run_id': str(run['run_id']), 'main': code['main'], 'repo': str(code['repo'].resolve()),
+                'base': base, 'bundle_sha': bundle_sha, 'files': paths, 'approval': task['approvals']['release']})
+            files = await _joined_worker(ctx, gitdelivery.fast_forward, code, sha, expected_base=base)
         except gitdelivery.GitError as exc:
             return {"outcome": "failed", "error": str(exc)}
         return {"outcome": "published", "files": [f"git://{code['main']}/{f}" for f in files],
@@ -289,7 +367,9 @@ async def _publish(run: dict[str, Any], ctx) -> dict[str, Any]:
     request = {"candidate_manifest_uri": f"vault://{project_id}/runs/{task_id}/candidate/manifest.json",
                "candidate_bundle_uri": bundle["bundle_uri"],
                "candidate_bundle_file_sha256": bundle["bundle_file_sha256"],
-               "implementation_run_id": task_id, "task_protocol": "single-agent.v2"}
+               "implementation_run_id": task_id, "task_protocol": "single-agent.v2",
+               "approval_message_id": run["input"].get("approval_message_id"),
+               "review_run_id": run["input"].get("review_run_id")}
     evidence = manifest_evidence(settings, project_id, bundle)
     result, _ = await _joined_worker(ctx, CapabilityBundleService(settings).publish, project_id=project_id,
                                    publish_run_id=str(run["run_id"]), request=request, cancel_event=ctx.cancel)
@@ -390,6 +470,25 @@ def reconcile_publication(settings, task, run):
             code = gitdelivery.config(settings, project_id)
             sha = bundle_sha[len(gitdelivery.PREFIX):]
             gitdelivery.git("merge-base", "--is-ancestor", sha, code["main"], cwd=code["repo"])
+            intent = run['input'].get('git_intent')
+            if intent is not None:
+                expected = {'project_id': project_id, 'task_id': task_id, 'run_id': str(run['run_id']),
+                            'main': code['main'], 'repo': str(code['repo'].resolve()), 'bundle_sha': bundle_sha,
+                            'approval': task['approvals']['release']}
+                if any(intent.get(k) != v for k, v in expected.items()) or not re.fullmatch(
+                        r'[0-9a-f]{40}|[0-9a-f]{64}', str(intent.get('base', ''))):
+                    raise ValueError('Git release intent does not match this run and approval')
+                gitdelivery.git('merge-base', '--is-ancestor', intent['base'], sha, cwd=code['repo'])
+                files = gitdelivery.release_paths(code, intent['base'], sha)
+                if files != intent.get('files'):
+                    raise ValueError('Git release intent differs from the approved commit range')
+                if operations.active(task):
+                    operations.check_targets(task, files)
+                return {'outcome': 'published', 'files': [f"git://{code['main']}/{f}" for f in files],
+                        'commits': [{'repo': 'code', 'commit': sha, 'files': files},
+                                    *(record for record in saved.get('commits', []) if record.get('repo') != 'code')]}
+            if saved.get('outcome') != 'published' or not saved.get('files'):
+                raise ValueError('missing publication intent or previously recorded release receipt')
             if operations.active(task):
                 prefix = f"git://{code['main']}/"
                 paths = saved.get("files", [])

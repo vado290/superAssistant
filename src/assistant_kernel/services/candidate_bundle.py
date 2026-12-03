@@ -144,3 +144,35 @@ class CandidateBundleService:
             "files": payload["files"],
             "file_artifacts": file_artifacts,
         }
+
+    def inspect(self, project_id, task_id, bundle_sha, target_uri=None, *, limit=131072):
+        """Read the exact sealed manifest or one verified UTF-8 artifact. Never re-seal."""
+        import re
+        if not isinstance(bundle_sha, str) or not re.fullmatch('[a-f0-9]{64}', bundle_sha):
+            raise ValueError('Expected a sealed file bundle digest')
+        vault = self.runtime.describe(project_id).vault_root.resolve(strict=True)
+        root = vault / 'runtime' / 'candidate-snapshots' / bundle_sha
+        manifest = root / 'bundle.json'
+        if manifest.resolve(strict=True) != manifest:
+            raise ValueError('Invalid snapshot location')
+        payload = json.loads(manifest.read_text('utf-8'))
+        seed = {k: payload[k] for k in ('schema_version', 'project_id', 'task_id', 'manifest_sha256')}
+        files = [{k: v for k, v in row.items() if k != 'artifact_uri'} for row in payload['files']]
+        seed['files'] = files
+        canonical = json.dumps(seed, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+        if (seed['schema_version'] != 'candidate-bundle.v1' or seed['project_id'] != project_id
+                or seed['task_id'] != str(task_id) or self._sha256(canonical) != bundle_sha):
+            raise ValueError('Snapshot does not match task and digest')
+        if target_uri is None:
+            return {'bundle_sha': bundle_sha, 'files': files}
+        item = next((f for f in files if f['target_uri'] == target_uri), None)
+        if not item or item['operation'] == 'delete':
+            raise FileNotFoundError('No content for this target in the sealed version')
+        location = root / 'files' / item['relative']
+        if (location.resolve(strict=True) != location or root / 'files' not in location.parents
+                or location.stat().st_size > limit):
+            raise ValueError('Snapshot artifact exceeds the read boundary')
+        data = location.read_bytes()
+        if self._sha256(data) != item['candidate_sha256']:
+            raise ValueError('Snapshot artifact differs from the sealed version')
+        return {'bundle_sha': bundle_sha, 'target_uri': target_uri, 'text': data.decode('utf-8')}

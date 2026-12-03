@@ -11,7 +11,7 @@ from typing import Any, Protocol
 from assistant_kernel.core import i18n
 from assistant_kernel.core.i18n import t
 from assistant_kernel.core.cards import StaleItem
-from assistant_kernel.core.gateway import render
+from assistant_kernel.core.gateway import card_details, render
 from assistant_kernel.core.gateway.config import GatewayConfig
 from assistant_kernel.core.kernel import Kernel
 
@@ -37,6 +37,7 @@ class GatewayService:
     def __init__(self, kernel: Kernel, config: GatewayConfig, transport: Transport):
         self.kernel, self.config, self.transport = kernel, config, transport
         self._inbound_locks = defaultdict(asyncio.Lock)
+        self._answer_forms: dict[str, dict[tuple[str, int], dict]] = {}
 
     # ------------------------------------------------------------ inbound
 
@@ -102,20 +103,38 @@ class GatewayService:
         item = next((i for i in (card or {}).get("items", []) if i["item_id"] == item_id), None)
         return card, item
 
+    async def _answer_pages(self, project, card, item):
+        from assistant_kernel.core import credentials
+        if render.waits_for_external_receipt(item):
+            return []
+        questions = item["content"]["questions"]
+        saved = set()
+        if any(q.get("credential") for q in questions):
+            vault = self.kernel.settings.data_root / "vaults" / project
+            saved = {entry["key"] for entry in await asyncio.to_thread(credentials.listing, vault)}
+        drafts = (card.get("drafts") or {}).get(str(item["target"]["id"]), {})
+        return [{"custom_id": f"coremodal:{item['item_id']}:answer:{page}", "title": t("gw.modal_answer"),
+                 "fields": [self._field(q, drafts, item, saved) for q in group]}
+                for page, group in enumerate(render.question_pages(item))]
+
     async def on_button(self, *, channel_id: str, user_id: str, interaction_id: str, custom_id: str) -> Reply:
         route = self.config.route(channel_id)
         if route is None or not self.config.allowed(user_id):
             return Reply(t("gw.no_permission"))
         _, item_id, action = custom_id.split(":", 2)
+        if action.startswith("answer:"):
+            page = int(action.split(":")[1])
+            cached = self._answer_forms.get(route[0], {}).get((item_id, page))
+            if cached is not None:
+                return Reply(modal=cached)
         card, item = await self._item(route[0], item_id)
         if item is None:
             return Reply(t("gw.stale"))
         if action.startswith("answer:"):
-            page = int(action.split(":")[1])
-            drafts = (card["drafts"] or {}).get(str(item["target"]["id"]), {})
-            fields = [self._field(q, drafts, item) for q in render.question_pages(item)[page]]
-            return Reply(modal={"custom_id": f"coremodal:{item_id}:answer:{page}", "title": t("gw.modal_answer"),
-                                "fields": fields})
+            if render.waits_for_external_receipt(item):
+                return Reply(t("gw.external_wait_answer"))
+            pages = await self._answer_pages(route[0], card, item) if item["kind"] == "questions" else []
+            return Reply(modal=pages[page]) if 0 <= page < len(pages) else Reply(t("gw.stale"))
         if action == "revise":
             questions = item["kind"] == "questions"
             return Reply(modal={"custom_id": f"coremodal:{item_id}:revise",
@@ -137,20 +156,28 @@ class GatewayService:
         card, item = await self._item(project_id, item_id)
         if item is None:
             return Reply(t("gw.stale"))
-        task_id = str(item["target"]["id"])
-        answers = {**(card["drafts"] or {}).get(task_id, {}), **{k: v for k, v in values.items() if v.strip()}}
         pages = render.question_pages(item)
-        page = int(rest[0]) if rest else 0
-        if len(pages) > 1:
-            # Never keep a key in the card's drafts (database): store secret answers first, keep only their notes.
-            answers = await self.kernel.store_secret_answers(project_id, item_id, answers)
-            await self.kernel.save_draft(project_id, task_id, answers)
-        missing = [q["text"] for q in item["content"]["questions"] if q.get("required", True) and not answers.get(q["id"])]
-        if missing and page < len(pages) - 1:
-            return Reply(t("gw.page_saved", start=(page + 1) * render.MODAL_FIELDS + 1))
-        if missing:
-            return Reply(t("gw.missing", list=t("list.separator").join(missing[:5])))
-        return await self._act(project_id, item_id, "submit", {"answers": answers}, user_id, interaction_id)
+        page = int(rest[0])
+        if not 0 <= page < len(pages):
+            return Reply(t("gw.stale"))
+        answers = {q["id"]: values[q["id"]] for q in pages[page] if q["id"] in values}
+        try:
+            result = await self.kernel.act(project_id, item_id, "answer_page",
+                {"answers": answers, "paged": len(pages) > 1}, user_id=user_id,
+                external_event_id=f"click:{interaction_id}")
+        except StaleItem:
+            return Reply(t("gw.stale"))
+        except ValueError as exc:
+            return Reply(t("gw.cannot", error=exc))
+        if result.get("action") == "duplicate":
+            return Reply(t("gw.answer_duplicate"))
+        if result.get("unvisited"):
+            unseen = set(result["unvisited"])
+            next_page = next(i for i, group in enumerate(pages) if any(q["id"] in unseen for q in group))
+            return Reply(t("gw.page_saved", start=next_page * render.MODAL_FIELDS + 1))
+        if result.get("missing"):
+            return Reply(t("gw.missing", list=t("list.separator").join(result["missing"][:5])))
+        return Reply(render.done_reply("submit"))
 
     async def _act(self, project_id, item_id, action, values, user_id, interaction_id) -> Reply:
         try:
@@ -175,7 +202,19 @@ class GatewayService:
             channels = self.config.projects.get(pid)
             if channels is None:
                 continue
-            for card in await self.kernel.displayed_cards(pid):
+            cards = await self.kernel.displayed_cards(pid)
+            forms = {}
+            for card in cards:
+                try:
+                    if card["status"] == "open":
+                        for item in card["items"]:
+                            if item["kind"] == "questions" and len(render.question_pages(item)) == 1:
+                                for page, spec in enumerate(await self._answer_pages(pid, card, item)):
+                                    forms[item["item_id"], page] = spec
+                except (OSError, ValueError):
+                    log.warning("Answer form preview unavailable for project %s", pid)
+            self._answer_forms[pid] = forms
+            for card in cards:
                 try:   # one broken card must not keep every other card from showing
                     await self._sync_card(channels, card)
                 except Exception:
@@ -184,6 +223,13 @@ class GatewayService:
     async def _sync_card(self, channels, card: dict) -> None:
         display = {"messages": {}, "reminded": {}, **(card["display"] or {})}
         current = {i["item_id"]: i for i in card["items"]} if card["status"] == "open" else {}
+        enriched = {}
+        for item_id, item in current.items():
+            task = None
+            if item.get("target", {}).get("kind") == "task" and item.get("target", {}).get("id"):
+                task = await self.kernel.get_task(item["target"]["id"])
+            enriched[item_id] = card_details.with_recovered_design(
+                self.kernel.settings, card["project_id"], item, task)
         changed = False
         for item_id, shown in list(display["messages"].items()):
             if item_id not in current:
@@ -198,14 +244,27 @@ class GatewayService:
                     log.info("card message %s was already deleted", shown["message_id"])
                 del display["messages"][item_id]
                 changed = True
-        for item_id, item in current.items():
+        for item_id, item in enriched.items():
             if item_id in display["messages"]:
+                shown = display['messages'][item_id]
+                needs_view = ((render.contract_sha(item) and not shown.get('contract_view')) or
+                              (render.design_sha(item) and not shown.get('design_view')) or
+                              (item['kind'] == 'questions' and not shown.get('editable_answers')))
+                if (needs_view and
+                        shown['channel_id'] == channels.supervisor_channel_id and hasattr(self.transport, 'refresh_card')):
+                    await self.transport.refresh_card(shown['channel_id'], shown['message_id'], render.render_item(item))
+                    shown['editable_answers'] = item['kind'] == 'questions'
+                    shown['contract_view'] = bool(render.contract_sha(item))
+                    shown['design_view'] = bool(render.design_sha(item))
+                    changed = True
                 continue
             body = render.render_item(item)
             message_id = await self.transport.send(channels.supervisor_channel_id, body["text"], body["buttons"],
                                                    body["attachment"])
             display["messages"][item_id] = {"channel_id": channels.supervisor_channel_id, "message_id": message_id,
-                                            "item": {"kind": item["kind"]}}
+                                            "item": {"kind": item["kind"]}, "editable_answers": item["kind"] == "questions",
+                                            "contract_view": bool(render.contract_sha(item)),
+                                            "design_view": bool(render.design_sha(item))}
             if item["target"]["kind"] == "task":
                 await self.transport.send(channels.pm_channel_id,
                                           render.pointer_text(self.transport.link(channels.supervisor_channel_id,
@@ -296,8 +355,8 @@ class GatewayService:
     # ------------------------------------------------------------ slash commands
 
     @staticmethod
-    def _field(q: dict, drafts: dict, item: dict) -> dict:
-        """One modal field; a credential question gets no suggested answer and says where the answer goes."""
+    def _field(q: dict, drafts: dict, item: dict, saved=frozenset()) -> dict:
+        """Build a modal field. Show only a saved-value reference or an explicitly requested public fixture."""
         credential = q.get("credential") if isinstance(q.get("credential"), dict) else None
         setup = q.get("model_setup") if isinstance(q.get("model_setup"), dict) else None
         if credential:
@@ -305,6 +364,8 @@ class GatewayService:
             fixture = {"design_public_test_usdm": "PUBLIC-FIXTURE-USDM",
                        "design_public_test_stocks": "PUBLIC-FIXTURE-STOCKS"}.get(credential.get("key"))
             default = fixture if fixture and q["text"].startswith(f"请原样填入公开测试字符串 {fixture}，") else ""
+            if credential.get("key") in saved and not default:
+                default = "@saved"
         elif setup:
             placeholder = i18n.t("gw.model_setup_placeholder",
                                  vendor=setup.get("recommended_vendor") or "dashscope")[:100]
@@ -312,9 +373,12 @@ class GatewayService:
         else:
             placeholder = i18n.t("gw.optional_options", options=" / ".join(map(str, q["options"])))[:100] \
                 if q.get("options") else None
-            default = str(drafts.get(q["id"]) or render.suggested_answer(item, q))[:4000]
+            default = str(drafts.get(q["id"], render.suggested_answer(item, q)))
+            if len(default) > 4000:
+                default = ""
+                placeholder = t("gw.long_suggestion")
         return {"id": q["id"], "label": q["text"][:45], "required": bool(q.get("required", True)), "default": default,
-                "placeholder": placeholder, "long_text": q["text"]}
+                "placeholder": placeholder, "long_text": q["text"], "paragraph": not credential and not setup}
 
     async def models_text(self) -> str:
         """/models (0.46.1): what every project's PM, Supervisor and triage run with, where each value comes from, and

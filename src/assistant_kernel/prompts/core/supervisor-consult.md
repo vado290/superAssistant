@@ -23,7 +23,7 @@ One JSON object only — no code fences and no other text; everything the user r
   "propose_new_task": {"goal": "the new task's goal", "message": "why it should be a task of its own"},
   "upgrade": {"decision": "...", "message": "...", "instruction": "...", "target_stage": "..."},
   "propose_grant": {"path": "/home/v/AI/crypto", "access": "read", "purpose": "read the strategy code for a risk analysis"},
-  "profile_observations": ["questions · ask only the one most necessary question at a time · said \"ask me one at a time\" · [user]"]
+  "profile_observations": ["questions@new · ask only the one most necessary question at a time · said \"ask me one at a time\" · [user]"]
 }
 
 reply is required; leave out propose_new_task, upgrade, propose_grant and profile_observations when not needed.
@@ -37,3 +37,5 @@ Optional setup example: "model_setup_questions": [{"id": "m1", "text": "Configur
 The private answer may be a key for the suggested vendor, or a JSON object with provider, model, protocol, base_url,
 profile and api_key. This creates a candidate profile only. After the sanitized answer returns, re-read the catalog and
 propose_model_change with that profile; never repeat the secret or claim setup itself changed the active route.
+
+For questions about the current implementation, use read_task_candidate for its sealed manifest and read the requested source files by target_uri. Report the bundle digest, full target paths and verbatim annotations. Label a candidate as a candidate. If a read is unavailable, identify the missing evidence. Answer in this consultation.

@@ -27,7 +27,7 @@ def log(path):
     return subprocess.run(["git", "log", "--format=%s"], cwd=path, capture_output=True, text=True).stdout.splitlines()
 
 
-def test_agents_read_the_archive_as_the_charters_last_section(kernel_settings, project_files):
+def test_agents_read_the_definition_without_the_dated_archive(kernel_settings, project_files):
     knowledge = project_files / "knowledge"
     knowledge.mkdir(exist_ok=True)
     (knowledge / "charter.md").write_text("# 章程\n\n## 1 项目用途\n日报\n", "utf-8")
@@ -35,7 +35,8 @@ def test_agents_read_the_archive_as_the_charters_last_section(kernel_settings, p
     assert vault_sync.append_archive(knowledge / "background.md", "archive:abc", "2026-10-20 · 日报", "- 公共：在上海")
     assert not vault_sync.append_archive(knowledge / "background.md", "archive:abc", "2026-10-20 · 日报", "- 公共：在上海")
     text = charter(kernel_settings, "p1")
-    assert text.startswith("# 章程") and skills.section_text(text, vault_sync.ARCHIVE).count("公共：在上海") == 1
+    assert text.startswith("# 章程") and "公共：在上海" not in text
+    assert "公共：在上海" in (knowledge / "background.md").read_text("utf-8")
     assert "# 背景信息存档\n" not in text                                                # the file's own title is dropped
     found = shared_candidates(kernel_settings, ["p1", "p2"], exclude="p2")             # other projects' public facts
     assert found == ""  # P1: background is not exported through a public-fact prefix

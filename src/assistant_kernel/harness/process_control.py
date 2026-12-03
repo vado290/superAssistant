@@ -62,7 +62,11 @@ async def run_managed_process(
     )
     start_ticks = process_start_ticks(process.pid)
     if on_started is not None:
-        await on_started(process.pid, start_ticks)
+        try:
+            await on_started(process.pid, start_ticks)
+        except BaseException:
+            await terminate_process_group(process)
+            raise
     readers = []
     buffers = [bytearray(), bytearray()]
     async def capture(stream, path, buffer):

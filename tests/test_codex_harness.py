@@ -28,6 +28,22 @@ def test_partial_or_failed_cli_is_not_a_completed_stage(end):
             '{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}\n'+end)
 
 
+@pytest.mark.parametrize('ids,expected,valid', [
+    (['a'], 'a', True), (['b'], 'a', False), (['a', 'b'], None, False),
+    (['', 'a'], 'a', False), (['a'], None, True),
+])
+def test_resume_receipt_binds_native_thread(ids, expected, valid):
+    events = [{'type': 'thread.started', 'thread_id': value} for value in ids]
+    events += [{'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'ok'}},
+               {'type': 'turn.completed'}]
+    content = '\n'.join(json.dumps(event) for event in events)
+    if valid:
+        assert CodexCliHarness.parse_jsonl(content, expected_thread=expected).physical_session_id == ids[0]
+    else:
+        with pytest.raises(ValueError, match='thread'):
+            CodexCliHarness.parse_jsonl(content, expected_thread=expected)
+
+
 def test_transient_error_before_completed_turn_is_not_replayed() -> None:
     result = CodexCliHarness.parse_jsonl(
         '{"type":"thread.started","thread_id":"id"}\n'
@@ -173,6 +189,61 @@ async def test_scoped_mcp_is_injected_without_scope_values_in_command(tmp_path, 
     assert captured["mcp"]["scope_context"]["KERNEL_SCOPE_PROJECT_ID"] == "p"
 
 
+@pytest.mark.parametrize('sandbox', ['read-only', 'workspace-write'])
+async def test_network_on_fresh_and_resumed_turns(tmp_path, monkeypatch, sandbox):
+    captured = []
+
+    async def fake_process(*command, **kwargs):
+        captured.append(command)
+        return 0, (
+            b'{"type":"thread.started","thread_id":"thread-network"}\n'
+            b'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+            b'{"type":"turn.completed","usage":{"input_tokens":10}}\n'
+        ), b"", 1
+
+    monkeypatch.setattr("assistant_kernel.harness.codex_cli.run_managed_process", fake_process)
+    harness = CodexCliHarness(ProjectRuntimeManager(tmp_path), codex_binary="codex")
+    for session in (None, 'thread-network'):
+        await harness.run_turn(AgentTurnRequest(
+            project_id="p", prompt="test", cwd=tmp_path,
+            sandbox=sandbox, bounded_workspace=True, physical_session_id=session,
+        ))
+
+    for command in captured:
+        if sandbox == 'read-only':
+            assert 'permissions.kernel_readonly.network.enabled=true' in command
+            assert 'permissions.kernel_readonly.filesystem={ ":root"="read" }' in command
+            assert '--sandbox' not in command and not any(arg.startswith('sandbox_mode=') for arg in command)
+        else:
+            assert 'sandbox_workspace_write.network_access=true' in command
+            assert 'sandbox_workspace_write.exclude_slash_tmp=true' in command
+
+
+async def test_generation_workspace_allows_network(tmp_path, monkeypatch):
+    captured = {}
+
+    async def fake_process(*command, **kwargs):
+        captured["command"] = command
+        return 0, (
+            b'{"type":"thread.started","thread_id":"thread-generation"}\n'
+            b'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n'
+            b'{"type":"turn.completed","usage":{"input_tokens":10}}\n'
+        ), b"", 1
+
+    monkeypatch.setattr("assistant_kernel.harness.codex_cli.run_managed_process", fake_process)
+    await CodexCliHarness(ProjectRuntimeManager(tmp_path), codex_binary="codex").run_turn(
+        AgentTurnRequest(
+            project_id="p", prompt="test", cwd=tmp_path,
+            sandbox="workspace-write",
+            generation_workspace_only=True,
+        )
+    )
+
+    command = " ".join(captured["command"])
+    assert "permissions.kernel_generation.network.enabled=true" in command
+    assert "sandbox_workspace_write.network_access=" not in command
+
+
 async def test_resume_reapplies_writable_roots(tmp_path, monkeypatch):
     captured = {}
     external = tmp_path / "external"
@@ -191,14 +262,16 @@ async def test_resume_reapplies_writable_roots(tmp_path, monkeypatch):
         ProjectRuntimeManager(tmp_path), codex_binary="codex"
     ).run_turn(AgentTurnRequest(
         project_id="p", prompt="continue", cwd=tmp_path,
-        physical_session_id="thread-old", sandbox="workspace-write",
+        physical_session_id="thread-resumed", sandbox="workspace-write",
         writable_roots=(external,),
     ))
-    command = " ".join(captured["command"])
-    assert "exec resume" in command
+    argv = captured["command"]
+    assert argv.index("-C") < argv.index("resume")
+    assert argv[argv.index("-C") + 1] == str(tmp_path)
+    command = " ".join(argv)
     assert "sandbox_workspace_write.network_access=true" in command
     assert "sandbox_workspace_write.writable_roots=" in command
-    assert str(external) in command
+    assert json.dumps(str(external)) in command
 
 
 async def test_pinned_permission_profile_replaces_legacy_sandbox_on_fresh_and_resume(
@@ -223,7 +296,7 @@ async def test_pinned_permission_profile_replaces_legacy_sandbox_on_fresh_and_re
 
     monkeypatch.setattr("assistant_kernel.harness.codex_cli.run_managed_process", fake_process)
     harness = CodexCliHarness(runtime, codex_binary="codex")
-    for native in (None, "thread-old"):
+    for native in (None, "thread-profile"):
         await harness.run_turn(AgentTurnRequest(
             project_id="p", prompt="test", cwd=tmp_path,
             physical_session_id=native, sandbox="workspace-write",
@@ -234,6 +307,7 @@ async def test_pinned_permission_profile_replaces_legacy_sandbox_on_fresh_and_re
     for command in captured:
         assert "-p" in command
         assert name in command
+        assert 'permissions."test".network.enabled=true' in command
         assert "--sandbox" not in command
         assert not any("sandbox_mode=" in item for item in command)
         assert not any("sandbox_workspace_write." in item for item in command)
@@ -273,10 +347,11 @@ async def test_read_only_turn_keeps_scope_auth_and_resume(tmp_path, monkeypatch)
         await harness.run_turn(AgentTurnRequest(
             project_id="p", prompt="read", cwd=tmp_path, sandbox="read-only", physical_session_id=session,
             codex_home=tmp_path / "codex-home", scoped_tools=("vault_list",), scope_context=scope))
-    (fresh, fresh_env), (resumed, resumed_env) = calls
-    assert fresh[fresh.index("--sandbox") + 1] == "read-only"
-    assert "resume" in resumed and "--sandbox" not in resumed and 'sandbox_mode="read-only"' in resumed
+    assert 'resume' not in calls[0][0] and 'resume' in calls[1][0]
     for command, env in calls:
+        assert 'default_permissions="kernel_readonly"' in command
+        assert 'permissions.kernel_readonly.filesystem={ ":root"="read" }' in command
+        assert 'permissions.kernel_readonly.network.enabled=true' in command
         joined = " ".join(command)
         assert env["CODEX_HOME"] == str(tmp_path / "codex-home") and env.get("KERNEL_MCP_CONFIG_PATH")
         assert "assistant_kernel.core.tools" in joined and "enabled_tools" in joined

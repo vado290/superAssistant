@@ -2,9 +2,10 @@
 name: assistant-project-chartering
 description: When creating a project, agree and write with the user the project charter (purpose, goals, background, scope, routing) and the creation parameters (id, name, capabilities, delivery mode, role notes); Kernel creates the project once the user approves.
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   load: {roles: [pm, supervisor], task_kinds: [bootstrap], capabilities: [project_management]}
   changelog:
+    - "1.4.0 2026-11-22 Start from the known purpose and first outcome. Defer open business questions."
     - "1.3.0 2026-10-23 Written in English, the skills' source language; the charter is written in the user's language with the headings the contract gives (ROUND6, 0.46.0)"
     - "1.2.0 2026-10-21 The charter only collects known long-term locations and retention agreements; no up-front directory design or extra hurdles for creating a project"
     - "1.1.0 2026-10-16 Code delivery (R4a) is live: code projects use git-repo"
@@ -29,8 +30,11 @@ contract (Kernel gives it in the prompt), headings exactly as given there.
 2. **Industry research**: when the project concerns a specific industry, send an industry-research subagent by
    assistant-domain-research; its result goes into this task's domain_brief (stored as the new project's industry brief
    when the project is created), and its question bank organises your questions.
-3. **Collect and confirm**: the project's purpose, business goals and success criteria, users and scenarios, organisation
-   and industry background, scope (in scope / out of scope), constraints. When existing repositories or granted
+3. **Start with what is known**: agree on today's purpose, the first useful outcome and its immediate constraints.
+   Fill the required headings with available facts. Mark unknown goals, users, scenarios, background or scope as open.
+   Ask only if the answer changes the next decision or a required creation parameter. Keep individual concerns and
+   inferences in the profile. As the project matures, its charter describes the agreed purpose and scope, and its
+   local role notes describe working agreements supported by actual deliveries. When existing repositories or granted
    directories, fixed delivery locations, data retention requirements and important exceptions are already clear, note
    them briefly under constraints with their source; the detailed structure follows the map or the existing project
    documents. Engineering organisation that is not yet clear is left to later design — do not ask the user to choose a

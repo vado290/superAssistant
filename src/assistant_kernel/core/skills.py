@@ -181,6 +181,9 @@ class Selection:
         parts = []
         if self.always:
             parts.append("## Skills\n\n" + "\n\n".join(f"### Skill {s.name} ({s.version})\n\n{s.body}" for s in self.always))
+        if self.on_demand and native:
+            parts.append('## Selected native skills (open when needed)\n\n' + '\n'.join(
+                f'- {skill.name}: {skill.description}' for skill in self.on_demand))
         if self.on_demand and not native:
             lines = [f"- {s.name}: {s.description} (full text: `{s.path.relative_to(vault).as_posix()}`)" for s in self.on_demand]
             parts.append("## Skills on demand (read the full text with vault_read_text when you need one)\n\n" + "\n".join(lines))
@@ -193,7 +196,10 @@ class Selection:
 
 def select(vault: Path, data_root: Path, **context: Any) -> Selection:
     """The skills of the agent named by `role` (its own folder) that its load rules pick for this run."""
-    chosen = [s for s in project_skills(vault, context["role"]) if matches(s.load, **context)]
+    handbook = Path(__file__).parents[1] / 'prompts' / 'core' / 'employee-handbook.md'
+    baseline = Skill('employee-operating-rules', '1', 'Common operating rules', {},
+                     handbook.read_text('utf-8').strip(), handbook)
+    chosen = [baseline, *(s for s in project_skills(vault, context['role']) if matches(s.load, **context))]
     shared = [s for s in shared_context(data_root) if matches(s.load, **context)]
     def deferred(skill):
         return skill.on_demand or context.get("stage") in (skill.load.get("on_demand_stages") or ())
@@ -248,7 +254,7 @@ def _install(skill: Skill, target: Path) -> None:
 def template_agents(skill: Skill) -> list[str]:
     """The project agents a template skill is for (its load.roles; no roles means both)."""
     roles = skill.load.get("roles") or MANAGING_AGENTS
-    return [agent for agent in MANAGING_AGENTS if agent in roles]
+    return [agent for agent in (*MANAGING_AGENTS, 'requirements','design','build','review','release') if agent in roles]
 
 
 def applies(skill: Skill, capabilities: frozenset[str], project_kind: str = "business") -> bool:
@@ -266,6 +272,8 @@ def install_templates(vault: Path, capabilities: frozenset[str], project_kind: s
         if not applies(skill, capabilities, project_kind):
             continue
         for agent in template_agents(skill):
+            if agent not in MANAGING_AGENTS and not (vault/'agents'/agent/'config.yaml').is_file():
+                continue
             target = agent_skill_dir(vault, agent) / skill.name
             if target.exists():
                 continue
@@ -376,21 +384,32 @@ def sync_templates(vault: Path, capabilities: frozenset[str], version: str,
     record = offered(vault) or {}
     known = set(record.get("offered") or [])
     applicable = [t for t in template_skills() if applies(t, capabilities, project_kind)]
+    pairs = set(record.get('offered_roles', ()))
+    legacy = 'offered_roles' not in record
+    definitions = []
+    if project_kind == 'business' and project_config(vault)['delivery'] == 'vault-files':
+        from assistant_kernel.core.personnel import install_stage_definitions
+        definitions = install_stage_definitions(vault, vault.name)
     installed = []
     for template in applicable:
-        if record and template.name in known:
-            continue
         for agent in template_agents(template):
+            if agent not in MANAGING_AGENTS and not (vault/'agents'/agent/'config.yaml').is_file():
+                continue
+            pair = f'{agent}/{template.name}'
+            # Legacy records cannot distinguish a deliberate removal from a missing install.
+            # Preserve ambiguous removals for explicit adoption.
+            previously_offered = pair in pairs or (legacy and template.name in known)
             target = agent_skill_dir(vault, agent) / template.name
-            if not target.exists():
+            if not previously_offered and not target.exists():
                 _install(template, target)
-                installed.append(f"{agent}/{template.name}")
+                installed.append(pair)
+            pairs.add(pair)
     refreshed, kept = refresh_unmodified(vault)
     path = vault / OFFERED
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"kernel_version": version, "template_fingerprint": template_fingerprint(), "offered": sorted(known | {t.name for t in applicable})},
+    path.write_text(json.dumps({"kernel_version": version, "template_fingerprint": template_fingerprint(), "offered_roles": sorted(pairs), "offered": sorted(known | {t.name for t in applicable})},
                                ensure_ascii=False, indent=2), "utf-8")
-    return {"installed": installed, "refreshed": sorted(set(refreshed)), "kept": sorted(set(kept))}
+    return {"installed": installed, "definitions": definitions, "refreshed": sorted(set(refreshed)), "kept": sorted(set(kept))}
 
 
 # ------------------------------------------------------------------ shared-context sections

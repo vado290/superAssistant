@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 import hashlib
+import math
 
 import httpx
 
@@ -42,6 +43,39 @@ def resolve(settings, project_id: str, purpose: str, capability: str, *, profile
     if profile is None and purpose not in bindings:
         raise ValueError("this model purpose has no released binding")
     return models.route(settings, capability, project_id=project_id, purpose=purpose, profile=profile, data=data)
+
+
+def _validated_data(raw, capability, inputs):
+    field = 'data' if capability == 'embedding' else 'choices'
+    rows = raw.get(field) if isinstance(raw, dict) else None
+    error = ValueError(f'provider returned invalid {capability} output')
+    if not isinstance(rows, list) or not rows:
+        raise error
+    if capability == 'embedding':
+        count = 1 if isinstance(inputs['texts'], str) else len(inputs['texts'])
+        if len(rows) != count:
+            raise error
+        dimensions = int(inputs['dimensions']) if 'dimensions' in inputs else None
+        indices = set()
+        for position, row in enumerate(rows):
+            vector = row.get('embedding') if isinstance(row, dict) else None
+            if not isinstance(vector, list) or not vector:
+                raise error
+            if dimensions is None:
+                dimensions = len(vector)
+            if len(vector) != dimensions or not all(type(x) in (int, float) and math.isfinite(x) for x in vector):
+                raise error
+            index = row.get('index', position)
+            if type(index) is not int or not 0 <= index < count or index in indices:
+                raise error
+            indices.add(index)
+    else:
+        for row in rows:
+            message = row.get('message') if isinstance(row, dict) else None
+            text = message.get('content') if isinstance(message, dict) else None
+            if not isinstance(text, str) or (capability == 'vision' and not text.strip()):
+                raise error
+    return rows
 
 
 async def _call(settings, project_id: str, purpose: str, capability: str, inputs: dict[str, Any], *, profile=None) -> dict:
@@ -108,7 +142,7 @@ async def _call(settings, project_id: str, purpose: str, capability: str, inputs
             if not response.is_success:
                 raise RuntimeError(f"provider call failed (HTTP {response.status_code}); previous route retained")
             raw = response.json()
-        output = {"data": raw.get("data") if capability == "embedding" else raw.get("choices"),
+        output = {"data": _validated_data(raw, capability, inputs),
                   "usage": CatalogChatProvider.normalize_usage(raw.get("usage"))}
     evidence = model_secrets.capability_evidence(settings, route, success=True)
     return {"route": {k: v for k, v in route.items() if k != "spec"}, "result": output, "evidence": evidence}

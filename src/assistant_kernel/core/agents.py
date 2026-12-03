@@ -41,6 +41,7 @@ class AgentConfig:
     profile: str | None = None             # model profile from config/models.yaml (harness.profile), 0.46.1
     disabled_skill_paths: tuple[str, ...] = ()
     selected_skill_paths: tuple[str, ...] = ()
+    strict_job_tools: bool = False  # scheduled turns: cap platform tools at this role's explicit list
 
 
 def _yaml(path: Path) -> dict[str, Any]:
@@ -92,7 +93,11 @@ class AgentLoader:
         context_policy = str(setting("context_policy") or "max")
         if context_policy not in {"model_default", "max", "custom"}:
             raise ValueError("context_policy must be model_default, max, or custom")
+        strict_job_tools = data.get("strict_job_tools", False)
+        if not isinstance(strict_job_tools, bool):
+            raise ValueError("strict_job_tools must be a boolean")
         config = AgentConfig(
+            strict_job_tools=strict_job_tools,
             agent_id=str(data.get("agent_id") or agent_dir.name), agent_key=str(data.get("agent_key") or agent_key),
             kind=str(data.get("kind") or "manager"), role_text=role_text,
             provider=setting("provider"), model=setting("model"),

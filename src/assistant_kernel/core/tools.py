@@ -407,6 +407,17 @@ def build_server(scope: Scope) -> MCPServer:
         return {"map": shown, "total_entries": len(entries), "count": len(matches), "entries": matches}
 
     @tool(READ_ONLY)
+    async def read_task_candidate(target_uri: str | None = None) -> dict:
+        """List this task's current sealed file candidate, or read one listed target verbatim."""
+        from assistant_kernel.services.candidate_bundle import CandidateBundleService
+        async with Database(settings).tx() as c:
+            row = await one(c, '''SELECT documents->'implementation_report'->>'bundle_sha' AS digest
+                FROM core.tasks WHERE project_id=%s AND task_id::text=%s''', (project_id, scope.task_id))
+        if not row or not row['digest']:
+            raise ValueError('No sealed implementation report for this task')
+        return CandidateBundleService(settings).inspect(project_id, scope.task_id, row['digest'], target_uri)
+
+    @tool(READ_ONLY)
     def list_credentials() -> dict:
         """The project's saved credentials WITHOUT values: key, service, purpose, who uses it, when updated.
         Check here before asking the user for a login or key; ask (a question marked credential) only if missing."""

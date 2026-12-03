@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from assistant_kernel.core.gateway.card_details import contract_sha, design_sha
 from assistant_kernel.core.i18n import stage_name as i18n_stage_name, t
 
 MESSAGE_LIMIT = 1900          # Discord allows 2000 characters per message
@@ -35,6 +36,11 @@ def _fit(text: str) -> tuple[str, str | None]:
     if len(text) <= MESSAGE_LIMIT:
         return text, None
     return text[:MESSAGE_LIMIT - 40].rstrip() + "\n" + t("card.long"), text
+
+
+def waits_for_external_receipt(item: dict[str, Any]) -> bool:
+    content = item["content"]
+    return bool(content.get("wait_for_receipt") and (content.get("receipt_requirement") or {}).get("kind") == "external")
 
 
 def question_pages(item: dict[str, Any]) -> list[list[dict[str, Any]]]:
@@ -71,8 +77,11 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
                 line += "\n   " + t("card.recommended") + hint
             lines.append(line)
         pages = question_pages(item)
-        buttons = [button(item_id, f"answer:{i}", answer_label(i, len(page), len(pages)))
-                   for i, page in enumerate(pages)]
+        waiting_for_external_receipt = waits_for_external_receipt(item)
+        lines.append(t("card.external_evidence_help" if waiting_for_external_receipt else "card.edit_answers_help"))
+        buttons = [] if waiting_for_external_receipt else [
+            button(item_id, f"answer:{i}", answer_label(i, len(page), len(pages)))
+            for i, page in enumerate(pages)]
         buttons += [button(item_id, "revise", t("card.other_thoughts")), button(item_id, "stop")]
         text, attachment = _fit("\n".join(lines))
     elif item["kind"] == "next_step":
@@ -87,7 +96,12 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
             lines.append(f"\n**{t('card.inferred')}**\n" + "\n".join(
                 f"- {i['text']}" + (t("card.basis", basis=i["basis"]) if i.get("basis") else "")
                 for i in content["inferred_intent"]))
-        lines.append(f"\n**{t('card.instruction')}**\n{content['instruction']}")
+        if contract_sha(item):
+            lines.append(f"送审版本 `{contract_sha(item)[:12]}`")
+        else:
+            lines.append(f"\n**{t('card.instruction')}**\n{content['instruction']}")
+        if design_sha(item):
+            lines.insert(2, f"设计版本 `{design_sha(item)[:12]}`")
         buttons = [button(item_id, a) for a in ("execute", "revise", "stop")]
         text, attachment = _fit("\n".join(line for line in lines if line))
     else:
@@ -137,6 +151,12 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
                                  reason=data.get("reason") or data.get("reply") or t("card.reason_unavailable"),
                                  handoff=data["handoff"])
         text, attachment = _fit(body)
+    if contract_sha(item):
+        buttons.append(button(item_id, 'contract', '查看条款'))
+        if item['kind'] == 'next_step':
+            buttons.append(button(item_id, 'instruction', '查看 PM 指令'))
+    if design_sha(item):
+        buttons.append(button(item_id, 'design', '查看设计文档'))
     return {"text": text, "buttons": buttons, "attachment": attachment}
 
 

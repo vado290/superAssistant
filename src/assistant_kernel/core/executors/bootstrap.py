@@ -52,7 +52,14 @@ def render_charter(spec: dict[str, Any], draft: str, created: str, task_id: str)
     body = "\n".join(line for line in body.splitlines() if not line.startswith("# ")).strip()   # its own title goes
     header = i18n.t("files.charter_header", name=spec["display_name"], project_id=spec["project_id"],
                     created=created, task=task_id[:8]) + "\n\n"
-    return header + CHARTER_GUIDANCE + "\n\n" + drop_section(body, ARCHIVE_TITLE).strip() + "\n"
+    body = drop_section(body, ARCHIVE_TITLE).strip()
+    team_heading = "Team responsibilities"
+    if skills.section_bounds(body.splitlines(), team_heading) is None:
+        template = (TEMPLATE / "knowledge" / "charter.md").read_text("utf-8")
+        team = skills.section_text(template, team_heading)
+        if team:
+            body += f"\n\n## {team_heading}\n{team}"
+    return header + CHARTER_GUIDANCE + "\n\n" + body + "\n"
 
 
 def write_project_files(settings, spec: dict[str, Any]) -> list[str]:
@@ -119,8 +126,11 @@ def write_project_files(settings, spec: dict[str, Any]) -> list[str]:
             write_brief(vault / "knowledge" / "domain-brief.md", f"brief:{brief['sha256'][:12]}",
                         i18n.t("files.created_brief", date=created), research)
     capabilities = skills.project_config(vault)["capabilities"]
+    from assistant_kernel import __version__
+    rollout = skills.sync_templates(vault, capabilities, __version__, spec.get('project_kind') or 'business')
+    written.extend(rollout['definitions'])
     written += [f"agents/{copy.split('/')[0]}/.agents/skills/{copy.split('/')[1]}"
-                for copy in skills.install_templates(vault, capabilities, spec.get("project_kind") or "business")]
+                for copy in rollout['installed']]
     return written
 
 

@@ -56,7 +56,7 @@ async def test_brief_draft_profile_context_and_delegations(kernel, sim, dispatch
                                                            kernel_settings, project_files):
     (project_files / "knowledge").mkdir(exist_ok=True)
     (project_files / "knowledge" / "user-profile.md").write_text("# 用户画像\n\n## 用户 u-42\n- 偏好选择题\n", "utf-8")
-    task_id = await start_requirements_turn(kernel, sim, dispatcher)
+    task_id = await start_requirements_turn(kernel, sim, dispatcher, user_id="u-42")
     reply = {"outcome": "needs_input", "summary": "调研后提问", "document": None,
              "questions": [{"id": "q1", "text": "门店有几家？"}],
              "delegations": [{"name": "industry-research", "goal": "零售日报调研", "result": "已写行业速写"},

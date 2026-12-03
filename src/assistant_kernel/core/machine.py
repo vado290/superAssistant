@@ -6,6 +6,7 @@ cursor: a queued run or a card item (principle P7).
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from psycopg.types.json import Jsonb
@@ -20,6 +21,7 @@ MUTEX = {"pm_turn": "pm", "supervisor": "supervisor", "validation": "validation"
 JSON_FIELDS = ("documents", "approvals", "pm_session")
 
 DECISION_ACTIONS = {
+    'personnel': ('approve', 'reject'),
     "release": ("approve", "reject"),
     "complete": ("approve", "reject"),
     "cancel": ("approve", "reject"),
@@ -45,6 +47,14 @@ EVOLUTION_INSTRUCTION = ("Review this project on demand: use the requested obser
 
 class InvalidResult(ValueError):
     """A model result breaks the contract; the run is failed (and retried) instead of applied."""
+
+
+class InvalidStageReceipt(InvalidResult):
+    """A formal stage worker submitted a receipt that the same role must repair."""
+
+    def __init__(self, role: str, message: str):
+        super().__init__(message)
+        self.role = role
 
 
 # ---------------------------------------------------------------- basic writes
@@ -78,11 +88,32 @@ async def enqueue(c, project_id: str, run_type: str, purpose: str = "default", r
 async def enqueue_job(c, job: dict[str, Any], planned, *, manual: bool, mutex_key: str,
                       request_key: str | None = None) -> dict[str, Any]:
     """A run of a scheduled job (ROUND3 S3): no task; one at a time per job; retried `retries` times."""
+    staffing = {}
+    if job['spec'].get('type') == 'agent':
+        binding = await one(c, 'SELECT dispatch_mode, paused FROM core.pilot_threads WHERE project_id=%s',
+                            (job['project_id'],))
+        if binding and binding['dispatch_mode'] == 'draining':
+            return {'refused': 'team_offline'}
+        role = job['spec']['entry'].removeprefix('agents/')
+        retired = await one(c, 'SELECT 1 FROM core.pilot_roles WHERE project_id=%s AND role_id=%s AND NOT active', (job['project_id'],role))
+        if retired:
+            transfer = await one(c, '''SELECT t.successor FROM core.role_job_transfers t JOIN core.pilot_roles r
+                ON r.project_id=t.project_id AND r.role_id=t.successor AND r.active WHERE t.project_id=%s AND t.job_id=%s
+                AND t.approved_spec=%s''',(job['project_id'],job['job_id'],Jsonb(job['spec'])))
+            if not transfer:
+                return {'refused':'retired_role'}
+            staffing['staffed_role'] = transfer['successor']
+        if binding and binding['dispatch_mode'] == 'legacy':
+            approved = await one(c, '''SELECT config_sha256 FROM core.pilot_roles
+                WHERE project_id=%s AND role_id=%s AND active''', (job['project_id'], staffing.get('staffed_role', role)))
+            if not approved or binding['paused']:
+                return {'refused': 'role_unavailable'}
+            staffing['legacy_role_sha'] = approved['config_sha256']
     return await one(
         c, """INSERT INTO core.runs(project_id, run_type, purpose, input, mutex_key, max_attempts)
               VALUES (%s, 'job', 'default', %s, %s, %s) RETURNING *""",
         (job["project_id"], Jsonb({"job_id": job["job_id"], "kind": job["kind"], "spec": job["spec"],
-                                   "planned_at": planned.isoformat(), "manual": manual,
+                                   "planned_at": planned.isoformat(), "manual": manual, **staffing,
                                    **({"request_key": request_key} if request_key else {})}),
          mutex_key, int(job["spec"].get("retries", 1)) + 1))
 
@@ -122,6 +153,11 @@ async def to_supervising(c, task, reason: str, **data: Any) -> dict[str, Any]:
 
 async def to_pm(c, task, turn_input: dict[str, Any], *, stage: str | None = None) -> dict[str, Any]:
     stage = stage or task["stage"]
+    from assistant_kernel.core import stage_roles
+    if not turn_input.get('role_assignment') and not operations.active(task):
+        slot = await stage_roles.assignment(c, task, stage)
+        if slot:
+            turn_input = {**turn_input, 'stage_assignment': slot, 'stage_basis': stage_roles.basis(task)}
     session = task["pm_session"]
     # A new session on a stage change or after SESSION_TURNS turns; it resumes from the ledger, notes and documents.
     fresh = session.get("stage") != stage or (session.get("turns") or 1) >= SESSION_TURNS
@@ -151,8 +187,11 @@ async def to_validating(c, task) -> dict[str, Any]:
 
 async def to_publishing(c, task) -> dict[str, Any]:
     task = await _update(c, task, state="publishing", stage="release")
+    release = task["approvals"]["release"]
+    review = task["documents"].get("review_report") or {}
     await enqueue(c, task["project_id"], "publish", "default",
-                  {"bundle_sha": task["approvals"]["release"]["bundle_sha"]}, task=task)
+                  {"bundle_sha": release["bundle_sha"], "approval_message_id": release.get("message_id"),
+                   "review_run_id": review.get("run_id") if release.get("review_sha") else None}, task=task)
     return task
 
 
@@ -181,10 +220,16 @@ async def close(c, task, state: str, reason: str, published_files: list[str] | N
     await cards.clear_task_extras(c, task["project_id"], task["task_id"])
     files = ", ".join(f.split("/", 3)[-1] for f in published_files or [])
     pid = task["project_id"]
+    origin_chat = None
+    if task.get('source_message_id') and task['origin'] in ('user', 'supervisor'):
+        origin_chat = await one(c, """SELECT channel, chat_id, user_id FROM core.messages
+            WHERE project_id=%s AND message_id=%s AND direction='inbound'""",
+            (pid, task['source_message_id']))
     receipt = await notify(c, pid, "pm",
                  (t("mx.task_completed", goal=task["goal"][:100])
                   + ("\n" + t("mx.published_files", files=files) if files else ""))
-                 if state == "completed" else t("mx.task_stopped", goal=task["goal"][:100]), task_id=task["task_id"])
+                 if state == "completed" else t("mx.task_stopped", goal=task["goal"][:100]),
+                 task_id=task["task_id"], chat=origin_chat)
     if str(task.get('source_ref') or '').startswith('product-run:'):
         resolution = {'state': state, 'reason': reason, 'files': published_files or [],
                       'report': task['documents'].get('operation_report') or task['documents'].get('implementation_report'),
@@ -267,9 +312,11 @@ async def grant_directory(c, project_id: str, directory: dict[str, str], *, reas
                              AND grant_kind='file' AND status='active'""", (project_id, directory["key"]))
     directory = grants.distinct_key(directory, str(active["policy_json"].get("path")) if active else None)
     body, sha = grants.policy(directory)
-    await c.execute("""UPDATE core.project_grants SET status='revoked', revoked_at=now()
-                       WHERE project_id=%s AND resource_key=%s AND grant_kind='file' AND status='active'""",
-                    (project_id, directory["key"]))
+    replaced = await one(c, """UPDATE core.project_grants SET status='revoked', revoked_at=now()
+                       WHERE project_id=%s AND resource_key=%s AND grant_kind='file' AND status='active'
+                       RETURNING grant_id""", (project_id, directory['key']))
+    if replaced:
+        await _cancel_grant_writer(c, project_id, replaced['grant_id'])
     await c.execute("""INSERT INTO core.project_grants(grant_id, project_id, grant_kind, resource_key, subject_kind,
                                                        policy_json, policy_sha256, approval_message_id)
                        VALUES (%s, %s, 'file', %s, 'project', %s, %s, %s)""",
@@ -284,11 +331,21 @@ async def grant_directory(c, project_id: str, directory: dict[str, str], *, reas
                            facts={"approval_message_id": _str(approval_message_id)})
 
 
+async def _cancel_grant_writer(c, project_id, grant_id):
+    writer = await one(c, '''UPDATE core.pilot_writers w SET revoked=true FROM core.pilot_threads b
+        WHERE w.project_id=%s AND w.grant_id=%s AND b.project_id=w.project_id AND b.holder=w.run_id
+        AND b.holder_token=w.token AND b.generation=w.generation RETURNING w.run_id''', (project_id, grant_id))
+    if writer:
+        await c.execute('UPDATE core.runs SET cancel_requested=true WHERE run_id=%s', (writer['run_id'],))
+        await c.execute('UPDATE core.pilot_threads SET paused=true WHERE project_id=%s', (project_id,))
+
+
 async def revoke_grant(c, project_id: str, key: str, *, reason: str) -> bool:
     row = await one(c, """UPDATE core.project_grants SET status='revoked', revoked_at=now()
                           WHERE project_id=%s AND resource_key=%s AND grant_kind='file' AND status='active'
-                          RETURNING policy_json""", (project_id, key))
+                          RETURNING grant_id,policy_json""", (project_id, key))
     if row:
+        await _cancel_grant_writer(c, project_id, row['grant_id'])
         await insert_iteration(c, project_id, None, kind="grant", source="user", significance="major",
                                title=t("mx.revoke_title", key=key), reason=reason,
                                changes=[{"type": "grant", "target": str(row["policy_json"].get("path")),
@@ -425,7 +482,32 @@ def is_cursor(task: dict[str, Any] | None, run: dict[str, Any]) -> bool:
 
 # ---------------------------------------------------------------- run results
 
-async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=None) -> None:
+async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=None) -> bool | None:
+    if run['run_type'] == 'role_turn' and run['purpose'] == 'skill_trial':
+        from assistant_kernel.core import personnel
+        return await personnel.finish_trial(c, settings, run, result)
+    if run['run_type'] == 'role_turn' and run['purpose'] == 'first_assignment':
+        inp = run['input']
+        receipt = (result.get('pilot_receipt') or {}).get('work') or {}
+        if result.get('outcome') == 'needs_pm':
+            await notify(c, run['project_id'], 'pm', str(result['question']),
+                         decision_id=inp['decision_id'], source_run=str(run['run_id']))
+            return False
+        if (result.get('outcome') != 'completed' or not isinstance(result.get('summary'), str)
+                or not result['summary'].strip() or receipt.get('outcome') != 'completed'
+                or receipt.get('summary') != result['summary']):
+            raise InvalidResult('First assignment requires a matching completed work summary')
+        await notify(c, run['project_id'], 'pm', result['summary'],
+                     decision_id=inp['decision_id'], source_run=str(run['run_id']))
+        return True
+    if run['run_type'] == 'role_turn' and run['purpose'] in ('consult','new_question'):
+        inp = run['input']
+        await enqueue(c, run['project_id'], 'supervisor', 'consult', {
+            **inp['source'], 'consulted_role': {'role_id': inp['role_id'], 'work_id': inp['work_id'],
+            'accepted_run': inp.get('accepted_run') or str(run['run_id']), 'consultation_run': str(run['run_id']),
+            'outcome': result['outcome'], 'report': result.get('summary') or result.get('progress'),
+            'question': result.get('question')}})
+        return run['purpose'] == 'new_question' and result['outcome'] == 'completed'
     if run["run_type"] == "supervisor" and run["purpose"] == "consult":
         return await _consult_result(c, run, result, settings=settings)
     if run["run_type"] == "supervisor" and run["purpose"] == "observe":
@@ -439,13 +521,93 @@ async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=
         return await _review_input_result(c, task, run, result)
     if not is_cursor(task, run):
         await event(c, run["project_id"], "stale_result", task_id=run["task_id"], run_id=run["run_id"])
-        return
+        return False
+    if run['input'].get('stage_assignment') and run['run_type'] == 'pm_turn':
+        return await _stage_result(c, task, run, result, settings)
+    if run['run_type'] == 'pm_turn' and run['input'].get('role_assignment') and task['stage'] == 'build':
+        # The caller holds the project lock. Check membership, not message creation time:
+        # even an older inbound message may have just been attached to this task.
+        pending = await pending_inputs(c, task['task_id'])
+        authority = run['input']['role_assignment']['authority']
+        extra = pending
+        if (extra or result.get('outcome') == 'needs_pm' or not operations.authorized(task)
+                or task['documents']['operation_authority'] != authority):
+            await event(c, task['project_id'], 'candidate_requires_pm_review', task_id=task['task_id'],
+                        run_id=run['run_id'], candidate=(result.get('report') or {}).get('bundle_sha'),
+                        pending_messages=[str(m['message_id']) for m in extra])
+            task = await _update(c, task, turn_count=task['turn_count'] + 1)
+            await to_pm(c, task, {'kind': 'operation', 'instruction':
+                        'Review the retained candidate against the new task input.',
+                        'candidate_run': str(run['run_id'])}, stage='operate')
+            return False
+        if settings is None or result.get('outcome') != 'completed' or not operations.within_budget(task):
+            raise InvalidResult('delegated execution cannot submit a candidate for this task')
+        from assistant_kernel.core.executors.delivery import register_role_candidate
+        report = await asyncio.to_thread(register_role_candidate, settings, task, run, result)
+        result = {**result, 'outcome': 'ready_for_validation', 'report': report}
+        await c.execute('UPDATE core.runs SET result=%s WHERE run_id=%s', (Jsonb(result), run['run_id']))
     handler = {"pm_turn": _pm_result, "supervisor": _supervisor_result, "validation": _validation_result,
                "publish": _publish_result, "bootstrap": _bootstrap_result}[run["run_type"]]
-    if run["run_type"] in ("publish", "pm_turn"):
+    if run["run_type"] in ("publish", "pm_turn", "supervisor"):
         await handler(c, task, run, result, settings=settings)
     else:
         await handler(c, task, run, result)
+
+
+async def _stage_result(c, task, run, result, settings):
+    from assistant_kernel.core import stage_roles
+    inp = run['input']
+    role = inp['stage_assignment']['role_id']
+    work = (result.get('pilot_receipt') or {}).get('work') or {}
+    if not isinstance(work, dict):
+        raise InvalidStageReceipt(role, 'Stage receipt work must be an object')
+    if (await stage_roles.assignment(c, task, role, receipt_run=run) != inp['stage_assignment'] or
+            work.get('outcome') != result.get('outcome') or inp['stage_basis'] != stage_roles.basis(task)):
+        raise InvalidResult('Stage assignment or document versions changed')
+    known_inputs = {str(message_id) for message_id in run['input'].get('known_inputs') or []}
+    pending = [message for message in await pending_inputs(c, task['task_id'])
+               if str(message['message_id']) not in known_inputs]
+    if pending:
+        await event(c, task['project_id'], 'stage_input_changed', task_id=task['task_id'], run_id=run['run_id'],
+                    message_ids=[str(message['message_id']) for message in pending])
+        await to_supervising(c, task, 'stage_input_changed', stage_role=role,
+                             input_messages=[str(message['message_id']) for message in pending])
+        return False
+    if work.get('outcome') == 'needs_pm' and work.get('question'):
+        question = {'id': 'stage_input', 'text': work['question']}
+        if work.get('credential_request'):
+            question['credential'] = work['credential_request']
+            question['text'] = f"Project credential for {question['credential']['service']}: {question['credential']['purpose']}"
+        await to_supervising(c, task, 'pm_questions', pm_questions=[question],
+                             summary=work.get('progress', ''))
+        return False
+    if (work.get('outcome') != 'completed' or not isinstance(work.get('summary'), str)
+            or not work['summary'].strip() or result.get('summary') != work['summary']):
+        raise InvalidStageReceipt(role, 'Stage receipt requires an explicit summary matching the top-level summary')
+    if role == 'release':
+        item = inp['release_item']
+        data = item['content']['data']
+        expected = {'bundle_sha': data['bundle_sha'], 'review_sha': data['review_sha'],
+                    'validation_sha': rules.validation_fingerprint(task)}
+        if rules.move_error(task, 'release'):
+            raise InvalidResult('Release is no longer eligible')
+        for field, value in expected.items():
+            if work.get(field) != value or field not in work:
+                raise InvalidStageReceipt(role, f'Resubmit {field} from the current release brief')
+        item['content']['message'] += '\n\n' + work['summary']
+        data['coordination_run'] = str(run['run_id'])
+        await to_awaiting(c, task, item)
+        return
+    if role != task['stage']:
+        raise InvalidResult('Stage role does not match task')
+    try:
+        report = await asyncio.to_thread(stage_roles.record_document, settings, task, run, work)
+    except stage_roles.InvalidStageReceipt as exc:
+        raise InvalidStageReceipt(role, str(exc)) from exc
+    outcome = 'ready_for_validation' if role == 'build' else 'completed'
+    accepted = {**result, 'report': report, 'outcome': outcome}
+    await c.execute('UPDATE core.runs SET result=%s WHERE run_id=%s', (Jsonb(accepted), run['run_id']))
+    await _pm_result(c, task, run, accepted, settings=settings)
 
 
 async def _pm_result(c, task, run, result, *, settings=None) -> None:
@@ -457,6 +619,8 @@ async def _pm_result(c, task, run, result, *, settings=None) -> None:
                                       "improvement_proposal", "operation_report") \
                 or not report.get("sha256"):
             raise InvalidResult("report needs a known kind and sha256")
+        if report["kind"] == "review_report":
+            report = {**report, "run_id": str(run["run_id"])}
         docs[report["kind"]] = report
     for free in result.get("free_documents") or []:   # working notes, domain brief: saved without approval
         if free.get("kind") not in drafts.FREE_DOCUMENTS or not free.get("sha256"):
@@ -538,13 +702,36 @@ async def _newer_input(c, task_id, since) -> dict[str, Any] | None:
         ORDER BY at DESC LIMIT 1""", (task_id, since, task_id, since))
 
 
-async def _supervisor_result(c, task, run, result) -> None:
+async def _supervisor_result(c, task, run, result, *, settings=None) -> None:
     newer = await _newer_input(c, task["task_id"], run["started_at"])
     if newer:
         # The user said something while Supervisor was thinking: evaluate again with it.
         await enqueue(c, task["project_id"], "supervisor", "evaluate", run["input"], task=task)
         await event(c, task["project_id"], "supervisor_reevaluate", task_id=task["task_id"], run_id=run["run_id"])
         return
+    if isinstance(result.get('propose_personnel'), dict):
+        from assistant_kernel.core import personnel
+        try:
+            item = await personnel.item(c, settings, task['project_id'], result['propose_personnel'], 'task', task['task_id'])
+        except (ValueError, OSError) as exc:
+            return await to_pm(c, task, {'instruction': f'岗位提案需修订：{exc}'})
+        return await to_awaiting(c, task, item)
+    selected = result.get('execution_role')
+    from assistant_kernel.core import gitdelivery
+    if (isinstance(selected, str) and settings is not None and not gitdelivery.config(settings, task['project_id'])
+            and operations.active(task) and task['stage'] == 'operate'
+            and result.get('decision') == 'propose_next' and result.get('target_stage') == 'build'):
+        registered = await one(c, '''SELECT r.role_id,r.config_sha256,b.generation FROM core.pilot_roles r
+            JOIN core.pilot_threads b USING(project_id) WHERE r.project_id=%s AND r.role_id=%s AND r.active
+            AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused''', (task['project_id'], selected))
+        if registered:
+            item = _supervisor_item(task, run['input'], result)
+            content = item['content']
+            content['role_assignment'] = dict(registered)
+            content['role_inputs'] = [str(m['message_id']) for m in await pending_inputs(c, task['task_id'])]
+            content['message'] += (f"\n岗位 {selected} 将在项目共享线程读取本卡简报及获准目标文件，"
+                                   "提交文本候选供验证。")
+            return await to_awaiting(c, task, item)
     if operations.active(task) and result.get("decision") == "propose_next":
         target = result.get("target_stage") or task["stage"]
         if (target in ("operate", "build") and operations.within_budget(task)
@@ -565,7 +752,18 @@ async def _supervisor_result(c, task, run, result) -> None:
             await event(c, task["project_id"], "operation_advance", task_id=task["task_id"], target=target)
             await to_pm(c, task, {"kind": "operation", "instruction": instruction}, stage=target)
             return
-    await to_awaiting(c, task, _supervisor_item(task, run["input"], result))
+    item = _supervisor_item(task, run['input'], result)
+    if item['content'].get('decision') == 'release':
+        from assistant_kernel.core import stage_roles
+        slot = await stage_roles.assignment(c, task, 'release')
+        if slot:
+            # Preserve the current stage so rejection and release gates still see the original transition.
+            task = await _update(c, task, state='pm')
+            await enqueue(c, task['project_id'], 'pm_turn', 'default', {
+                'stage': 'release', 'stage_assignment': slot, 'stage_basis': stage_roles.basis(task),
+                'release_item': item}, task=task)
+            return
+    await to_awaiting(c, task, item)
 
 
 INFERRED_ITEMS = 3
@@ -595,7 +793,8 @@ def _supervisor_item(task, run_input: dict[str, Any], result: dict[str, Any]) ->
         decision = "ask_user"   # no PM questions are pending: the model just means "ask the user"
     if run_input.get("reason") == "pm_questions":
         pm_questions = run_input["pm_questions"]
-        if decision != "relay_pm_questions" or not _covers(pm_questions, result):
+        if (any('credential' in q or 'model_setup' in q for q in pm_questions)
+                or decision != "relay_pm_questions" or not _covers(pm_questions, result)):
             return _raw_pm_questions(task, pm_questions)
         return cards.new_item(target_kind="task", target_id=str(task["task_id"]), kind="questions",
                               origin="pm", deliver_to="pm",
@@ -664,6 +863,8 @@ def _supervisor_item(task, run_input: dict[str, Any], result: dict[str, Any]) ->
                               content={"message": message, "instruction": result["instruction"],
                                        "inferred_intent": _inferred(result.get("inferred_intent")),
                                        "target_stage": target, "approve": approve, "doc_shas": shas,
+                                       **({"display_design_sha": design_sha} if
+                                          (design_sha := rules.doc_sha(task, "solution_design")) else {}),
                                        **({"operation_authority": operation_authority} if operation_authority else {}),
                                        "track": track, "track_changed": track != task.get("track", "full")})
     if decision in ("propose_complete", "propose_cancel"):
@@ -869,7 +1070,39 @@ async def _upgrade_item(c, task, old_item, proposal: dict[str, Any]) -> None:
     return new
 
 
+async def _ask_staff(c, run, selection):
+    brief = selection.get('question')
+    if not isinstance(brief, str) or not 0 < len(brief.strip()) <= 2400:
+        raise InvalidResult('A specialist needs a bounded shared question')
+    row = await one(c, '''SELECT r.role_id,r.config_sha256,b.generation FROM core.pilot_roles r
+        JOIN core.pilot_threads b USING(project_id) WHERE r.project_id=%s AND r.role_id=%s AND r.active
+        AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused AND COALESCE(r.appointment->'pending_skills','[]'::jsonb)='[]'::jsonb''',
+        (run['project_id'], str(selection.get('role_id'))))
+    if not row:
+        raise InvalidResult('Selected specialist is unavailable for this consultation')
+    source = {k:run['input'][k] for k in ('message_id','context_task_id') if k in run['input']}
+    await enqueue(c, run['project_id'], 'role_turn', 'new_question', {**row, 'source':source,
+        'work_id':'question:'+str(run['run_id']), 'shared_question':brief.strip(), 'source_run':str(run['run_id'])})
+
+
 async def _consult_result(c, run, result, *, settings=None) -> None:
+    if isinstance(result.get('ask_staff'), dict) and not run['input'].get('consulted_role'):
+        return await _ask_staff(c, run, result['ask_staff'])
+    selection = result.get('consult_work')
+    if isinstance(selection, dict) and not run['input'].get('consulted_role'):
+        row = await one(c, '''SELECT r.config_sha256,b.generation,w.role_id,w.work_id,w.accepted_run
+            FROM core.pilot_role_work w JOIN core.pilot_roles r USING(project_id,role_id)
+            JOIN core.pilot_threads b USING(project_id) JOIN core.runs a ON a.run_id=w.accepted_run
+            WHERE w.project_id=%s AND w.role_id=%s AND w.work_id=%s AND w.accepted_run::text=%s
+            AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused AND r.active AND a.result->'pilot_receipt'->>'generation'=b.generation::text
+            AND a.result->'pilot_receipt'->>'config_sha256'=r.config_sha256''',
+            (run['project_id'], str(selection.get('role_id')), str(selection.get('work_id')),
+             str(selection.get('accepted_run'))))
+        if row:
+            await enqueue(c, run['project_id'], 'role_turn', 'consult', {
+                **row, 'accepted_run': str(row['accepted_run']), 'source_run': str(run['run_id']),
+                'source': {k: run['input'][k] for k in ('message_id','context_task_id') if k in run['input']}})
+            return
     if not result.get("reply"):
         raise InvalidResult("a consultation must reply to the user")
     message = await one(c, "SELECT * FROM core.messages WHERE message_id=%s", (run["input"]["message_id"],))
@@ -896,6 +1129,13 @@ async def _consult_result(c, run, result, *, settings=None) -> None:
         await cards.add_item(c, run["project_id"], cards.new_item(
             target_kind="consultation", target_id=str(run["run_id"]), kind="questions", origin="supervisor",
             content={"message": t("mx.model_setup_q"), "questions": questions, "model_setup_only": True}))
+    if isinstance(result.get('propose_personnel'), dict):
+        from assistant_kernel.core import personnel
+        try:
+            item = await personnel.item(c, settings, run['project_id'], result['propose_personnel'], 'consultation', run['run_id'])
+            await cards.add_item(c, run['project_id'], item)
+        except (ValueError, OSError) as exc:
+            await notify(c, run['project_id'], 'supervisor', f'岗位提案需修订：{exc}', chat=chat)
     proposal = result.get("propose_model_change")
     if isinstance(proposal, dict) and settings is not None:
         from assistant_kernel.core import models, model_gateway
@@ -1003,6 +1243,16 @@ async def _triage_result(c, run, result, *, settings=None) -> None:
     message = await one(c, "SELECT * FROM core.messages WHERE message_id=%s", (run["input"]["message_id"],))
     chat = {"channel": message["channel"], "chat_id": message["chat_id"], "user_id": message["user_id"]}
     reply = str(result.get("reply") or "").strip()
+    if decision == 'ask_staff':
+        return await _ask_staff(c, run, result.get('ask_staff') or {})
+    if decision == 'staff_gap':
+        from assistant_kernel.core import personnel
+        draft = result.get('staff_gap') or {}
+        clean = {key:personnel._text(draft,key) for key in ('role_id','reason','duties','first_task','acceptance')}
+        clean['required_skills'] = draft.get('required_skills', [])
+        await enqueue(c, project_id, 'supervisor', 'consult', {'message_id':str(message['message_id']),
+            'context_task_id':run['input'].get('context_task_id'), 'staff_gap':clean})
+        return
     if decision == "consult":
         await consult(c, project_id, message)
         return
@@ -1231,7 +1481,7 @@ async def _job_observation(c, run, job_id: str, level: str, **payload: Any) -> N
     await enqueue(c, run["project_id"], "supervisor", "observe", {"event_id": event_id, "job_id": job_id})
 
 
-async def _job_result(c, run, result) -> None:
+async def _job_result(c, run, result) -> bool | None:
     """A scheduled job finished: persist its result as an operational observation and notify its receivers."""
     job_id, spec = run["input"]["job_id"], run["input"]["spec"]
     job = await one(c, "SELECT failures, status, spec FROM core.jobs WHERE project_id=%s AND job_id=%s",
@@ -1247,20 +1497,21 @@ async def _job_result(c, run, result) -> None:
         await _job_observation(c, run, job_id, 'info', status='handed_off', handoff_state=stage,
                                planned_at=run['input']['planned_at'], summary=question[:500], attempt=run['attempt'])
         if stale:
-            return
+            return False
         await c.execute("""UPDATE core.jobs SET last_at=now(), last_status='handed_off', last_message=%s
                            WHERE project_id=%s AND job_id=%s""", (question[:500], pid, job_id))
         await cards.add_item(c, pid, cards.new_item(target_kind='consultation', target_id=rid, kind='questions',
             origin='supervisor', deliver_to='supervisor', content={'product_run': rid,
             'message': t('mx.product_question', job=job_id, planned=run['input']['planned_at']),
-            'questions': [{'id': 'decision', 'text': question, 'required': True}]}))
+            'questions': [{'id': 'decision', 'text': question, 'required': True,
+                           **({'credential': result['credential_request']} if result.get('credential_request') else {})}]}))
         return
     await _job_observation(c, run, job_id, "info", status="succeeded", summary=summary,
                            log=str(result.get("log") or "")[:500], planned_at=run["input"].get("planned_at"),
                            manual=bool(run["input"].get("manual")), attempt=run["attempt"],
                            **({"stale": True} if stale else {}))
     if stale:   # a run of a retired or since-changed job: recorded, but it says nothing about the current job
-        return
+        return False
     await c.execute("""UPDATE core.jobs SET last_at=now(), last_status='succeeded', last_message=%s, failures=0
                        WHERE project_id=%s AND job_id=%s""",
                     (summary, run["project_id"], job_id))
@@ -1347,6 +1598,14 @@ async def _triage_exhausted(c, run, reason: str) -> None:
 
 async def on_exhausted(c, run: dict[str, Any]) -> None:
     """A run failed after all retries: give the user a way forward instead of getting stuck."""
+    if run['run_type'] == 'role_turn' and run['purpose'] == 'first_assignment':
+        await notify(c, run['project_id'], 'pm', f"岗位 {run['input']['role_id']} 的首项工作需要跟进。",
+                     decision_id=run['input']['decision_id'], source_run=str(run['run_id']))
+        return
+    if run['run_type'] == 'role_turn' and run['purpose'] in ('consult','new_question'):
+        await enqueue(c, run['project_id'], 'supervisor', 'consult', {**run['input']['source'],
+                      'consulted_role': {'role_id': run['input']['role_id'], 'outcome': 'unavailable'}})
+        return
     if run["run_type"] == "bootstrap":
         project_id = str((run.get("input") or {}).get("spec", {}).get("project_id") or "")
         if project_id:
@@ -1524,7 +1783,22 @@ async def _next_step_action(c, task, item, action, values, source_message_id, *,
         raise ValueError(t("mx.model_gate", error=error))
     task = await _update(c, task, approvals=approvals, track=track,
                          **({"execution_mode": "standard"} if escalation else {}))
+    assignment = content.get('role_assignment')
+    if assignment:
+        registered = await one(c, '''SELECT r.role_id,r.config_sha256,b.generation FROM core.pilot_roles r
+            JOIN core.pilot_threads b USING(project_id) WHERE r.project_id=%s AND r.role_id=%s AND r.active
+            AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused''', (task['project_id'], assignment['role_id']))
+        if (not registered or dict(registered) != assignment or content['target_stage'] != 'build'
+                or not operations.authorized(task) or not operations.within_budget(task)):
+            raise cards.StaleItem('role or approved operation scope changed')
+        from assistant_kernel.core.executors.delivery import role_target_inputs
+        files = await asyncio.to_thread(role_target_inputs, settings, task)
+        assignment = {**assignment, 'files': files}
+    known_inputs = [str(message['message_id']) for message in await pending_inputs(c, task['task_id'])]
     result = await to_pm(c, task, {"kind": "instruction", "instruction": content["instruction"],
+                                   **({'role_assignment': {**assignment, 'card': item['item_id'],
+                                       'authority': content['operation_authority'], 'known_inputs': content['role_inputs']}} if assignment else {}),
+                                   "known_inputs": known_inputs,
                                    "inferred_intent": content.get("inferred_intent") or [],
                                    "note": values.get("text", "")}, stage=content["target_stage"])
     text = t("card.history_instruction", task=task["task_id"], stage=i18n.stage_name(content["target_stage"]),
@@ -1547,6 +1821,12 @@ async def _next_step_action(c, task, item, action, values, source_message_id, *,
 
 async def _decision_action(c, task, item, action, values, source_message_id, *, settings=None):
     decision, data = item["content"]["decision"], item["content"]["data"]
+    if decision == 'personnel':
+        from assistant_kernel.core import personnel
+        await personnel.decide(c,settings,task['project_id'],item,action,source_message_id)
+        await to_pm(c, task, {'instruction': 'Resume the original work after the staffing decision.',
+            'personnel_action': action, 'first_task': item['content']['data'].get('first_task') if action == 'approve' else None})
+        return {'task_id': task['task_id']}
     if action not in DECISION_ACTIONS[decision]:
         raise ValueError(f"{decision} accepts {DECISION_ACTIONS[decision]}")
     note = values.get("text", "")
@@ -1709,6 +1989,14 @@ async def _consultation_action(c, project_id, item, action, source_message_id, *
                                    "note": (values or {}).get("text", "")}})
         return {}
     data = item["content"]["data"]
+    if item['content']['decision'] == 'role_memory':
+        from assistant_kernel.core import role_memory
+        await role_memory.decide(c, project_id, item, action, source_message_id)
+        return {}
+    if item['content']['decision'] == 'personnel':
+        from assistant_kernel.core import personnel
+        await personnel.decide(c,settings,project_id,item,action,source_message_id)
+        return {}
     if item["content"]["decision"] not in ("new_task", "shared_update", "grant", "project_access_request", "model_change", "handoff") or action not in ("approve", "reject"):
         raise ValueError("consultation items accept approve or reject")
     if item["content"]["decision"] == "model_change":

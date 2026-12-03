@@ -54,6 +54,34 @@ def next_time(rule, zone, after):
     raise ValueError('No supported future time could be resolved')
 
 
+def latest_due(rule, zone, first_due, now):
+    """Latest scheduled UTC instant in [first_due, now], including the persisted occurrence."""
+    first_due, now = instant(first_due), instant(now)
+    if first_due == now or rule['kind'] == 'once':
+        return first_due
+    if rule['kind'] == 'interval':
+        anchor = instant(rule['anchor'])
+        step = timedelta(seconds=rule['seconds'])
+        return max(first_due, anchor + ((now - anchor) // step) * step)
+
+    tz = ZoneInfo(zone)
+    local = now.astimezone(tz)
+    wall = local.replace(tzinfo=None)
+    if local.fold:
+        # The whole first copy of the repeated hour has already elapsed.
+        wall += local.replace(fold=0).utcoffset() - local.utcoffset()
+    # Five-field cron has minute precision. Start strictly after the current minute.
+    cursor = wall.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    iterator = croniter(rule['expression'], cursor, day_or=True, max_years_between_matches=8)
+    for naive in iterator.all_prev(datetime):
+        target = naive.replace(tzinfo=tz, fold=0).astimezone(UTC)
+        if target <= first_due:
+            break
+        if target <= now and target.astimezone(tz).replace(tzinfo=None) == naive:
+            return target
+    return first_due
+
+
 def preview(rule, zone='Asia/Shanghai', *, after=None, count=5):
     after = instant(after or datetime.now(UTC))
     validate_rule(rule, zone)

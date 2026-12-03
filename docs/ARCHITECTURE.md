@@ -32,6 +32,10 @@ The Kernel runs every project of the personal super assistant. A project has a v
 9. **A task waiting 7 days for the user ends on its own** (`Kernel.expire_idle_tasks`), so it never blocks the
    project's next task.
 
+## Role lessons
+
+Project setting `role_memory: "markdown"` publishes approved role lessons to each role's `memory/lessons.md`. The existing successful run stores the proposal, and a project approval event pins the run, key, action and reviewer message. The renderer can rebuild a missing or edited file from these records. Retain the referenced runs and events. This mode requires no role-memory-specific table at runtime. `role_memory: true` keeps the dedicated-table backend. Projects with existing lessons should retain their current mode until their history is explicitly migrated. The modes have independent histories. Unset or false disables prompt loading. Duties and permissions follow their own approval flows.
+
 ## Flow of a task
 user message in #pm → triage (chat / start a task / route) → task `queued` → `supervising` (Supervisor proposes
 the next step) → card item (user confirms) → `pm` (one PM turn of the current stage) → `supervising` → …
@@ -94,7 +98,7 @@ Keep the pinned JSON and manifest unchanged when correcting interface documentat
 
 The current MCP surface is defined by `core/tools.py:build_server`, selected by `core/executors/common.py:effective_tools` and
 exposed through `harness/mcp_config.py:compile_mcp`. Registration filters the invocation allowlist; initialization, project scope
-and the current Run lease are enforced by the tool wrapper. Successful tool output is not human approval. The 35 source
+and the current Run lease are enforced by the tool wrapper. Successful tool output is not human approval. The 36 source
 registrations are a union, not the number exposed to every invocation. HTTP routes are explicitly mounted by `api/main.py`
 from `api/dashboard.py` and `api/host.py`; MCP names do not automatically become HTTP endpoints.
 
@@ -166,7 +170,7 @@ signature, documented scope and implementation response, not infer compatibility
 
 ### Current MCP tools outside the v1.2 public registry
 
-These 28 tools complete the reverse mapping; the seven same-name tools above complete the 35-tool union.
+These 29 tools and the seven same-name tools above account for all 36 registrations.
 
 | Current owner | Tools |
 |---|---|
@@ -176,6 +180,7 @@ These 28 tools complete the reverse mapping; the seven same-name tools above com
 | `core/host_operations.py` | host_capabilities, host_submit, host_status |
 | `core/skill_updates.py` | list_skill_updates |
 | `core/projectmap.py` | map_lookup |
+| `core/tools.py`, `services/candidate_bundle.py` | read_task_candidate |
 | `core/credentials.py` | list_credentials, get_credential |
 | `core/model_plan.py`, `core/model_gateway.py`, `core/models.py` | kernel_model_preflight, kernel_model_call, kernel_model_catalog |
 | `storage/project_runtime.py` | vault_list, vault_read_text |
@@ -183,6 +188,13 @@ These 28 tools complete the reverse mapping; the seven same-name tools above com
 
 When reviewing an interface change, reconcile both sets, inspect arguments/results and scope, and run the existing tests for
 the changed entry point. Do not enforce equality between the sets or introduce a second runtime registry for documentation.
+
+## Network and filesystem policy boundaries
+
+Kernel allows outbound network access for model turns, including read-only Design, bounded
+operation workspaces and generation workspaces. Fresh and resumed turns apply the same policy.
+Filesystem permissions govern which paths each turn may read or write. Scoped Kernel tools
+control access to project credentials. Network availability also depends on the deployment.
 
 ## Dispatcher resource and recovery boundaries
 `CORE_MODEL_CAP` is a per-dispatcher limit for PM, Supervisor, triage and agent jobs. Script jobs and service
@@ -240,7 +252,7 @@ Database-owned project identity, Project Access and configured tool restrictions
 
 - Idle PM triage answers small questions directly or creates bounded operation work. Busy or waiting triage separates
   conversation, supplements and independent work; independent operation tasks queue behind the single active cursor.
-- Analysis starts at `operate`, with a fresh invocation-specific workspace, disabled network, no subagents and no
+- Analysis starts at `operate`, with a fresh invocation-specific workspace, outbound network access subject to deployment policy, no subagents and no
   credential-value, host-submit or model-call tools. Analysis outputs from prior attempts are marked as incomplete
   evidence until checked. The report includes artifact paths/hashes; the task and existing change stream retain references.
   Report completion does not replace the project's released operational baseline.

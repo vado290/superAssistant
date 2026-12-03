@@ -19,7 +19,7 @@ from assistant_kernel.core.vault_sync import sync_vaults
 
 log = logging.getLogger(__name__)
 # Agent jobs share the per-dispatcher model valve; scripts and service restarts do not.
-MODEL_RUNS = ("pm_turn", "supervisor", "triage")
+MODEL_RUNS = ("pm_turn", "supervisor", "triage", "role_turn")
 
 
 @dataclass
@@ -27,6 +27,8 @@ class ExecutionContext:
     kernel: Kernel
     services: dict[str, Any] = field(default_factory=dict)   # harness, settings, ... shared by executors
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    writer_pid: int | None = None
+    readonly_exit: dict | None = None
 
 
 Executor = Callable[[dict[str, Any], ExecutionContext], Awaitable[dict[str, Any]]]
@@ -37,10 +39,21 @@ class Dispatcher:
                  services: dict[str, Any] | None = None, worker_id: str | None = None,
                  lease_seconds: int = 900, poll_seconds: float = 1.0,
                  recover_every_seconds: float = 30.0, model_cap: int | None = None,
-                 weekly_evolution: bool = False, run_jobs: bool = False):
+                 weekly_evolution: bool = False, run_jobs: bool = False, pilot_worker: bool = False):
         self.kernel = kernel
+        self.pilot_worker = pilot_worker
+        if pilot_worker:
+            from assistant_kernel.core.executors.job import execute_pilot_turn
+            required = {'settings', 'pilot_public_root', 'pilot_harness', 'pilot_briefs'}
+            if not required.issubset(services or {}):
+                raise ValueError('Pilot worker requires isolated harness, public workspace, settings and approved briefs')
+            executors = {kind: execute_pilot_turn for kind in ('pm_turn', 'job', 'role_turn')}
         self.executors = executors
         self.services = services or {}
+        self.team_project = self.services.get('team_project')
+        if self.team_project and pilot_worker:
+            raise ValueError('Choose one team worker mode')
+        self._prefer_team = True
         self.worker_id = worker_id or f"{socket.gethostname()}:{os.getpid()}:dispatcher"
         self.lease_seconds = lease_seconds
         self.poll_seconds = poll_seconds
@@ -67,8 +80,22 @@ class Dispatcher:
         types = self._claimable_types()
         if not types:
             return None
-        run = await self.kernel.claim(self.worker_id, lease_seconds=self.lease_seconds, run_types=types,
-                                      allow_agent_jobs=self._model_capacity_available())
+        capacity = self._model_capacity_available()
+        if self.pilot_worker and not capacity:
+            return None
+        async def team_claim():
+            return await self.kernel.claim(self.worker_id, lease_seconds=self.lease_seconds,
+                run_types=('role_turn', 'pm_turn', 'job'), pilot_worker=True, team_project=self.team_project)
+
+        enabled = self.team_project and capacity
+        run = await team_claim() if enabled and self._prefer_team else None
+        if run is None:
+            run = await self.kernel.claim(self.worker_id, lease_seconds=self.lease_seconds, run_types=types,
+                                          allow_agent_jobs=capacity, **({'pilot_worker': True} if self.pilot_worker else {}))
+        if run is None and enabled and not self._prefer_team:
+            run = await team_claim()
+        if run and enabled:
+            self._prefer_team = 'pilot_binding' not in run
         if run is None:
             return None
         task = asyncio.create_task(self._execute(run), name=f"run-{run['run_id']}")
@@ -78,7 +105,20 @@ class Dispatcher:
 
     async def _execute(self, run: dict[str, Any]) -> None:
         context = ExecutionContext(self.kernel, self.services)
-        work = asyncio.create_task(self.executors[run["run_type"]](run, context))
+        try:
+            await self._run_and_report(run, context)
+        finally:
+            if context.writer_pid is not None:
+                from assistant_kernel.core import writer_handoff
+                await writer_handoff.settle(self.kernel, run, context.writer_pid)
+
+    async def _run_and_report(self, run, context):
+        if self.team_project and 'pilot_binding' in run:
+            from assistant_kernel.core.executors.job import execute_pilot_turn
+            executor = execute_pilot_turn
+        else:
+            executor = self.executors[run['run_type']]
+        work = asyncio.create_task(executor(run, context))
         beat = asyncio.create_task(self._heartbeat(run, context, work))
         try:
             result = await work
@@ -91,7 +131,7 @@ class Dispatcher:
             # A publish may have partly applied files: never retry it blindly, go to reconciliation.
             await self._report_failure(run, {"type": type(exc).__name__, "message": str(exc)[:2000],
                                             **({"model_metadata": exc.model_metadata} if hasattr(exc, "model_metadata") else {})},
-                                       retryable=run["run_type"] != "publish")
+                                       retryable=run["run_type"] != "publish", readonly_exit=context.readonly_exit)
             return
         finally:
             beat.cancel()
@@ -102,9 +142,9 @@ class Dispatcher:
         except Exception:   # e.g. the database was unreachable: the lease expires and recovery takes over
             log.exception("reporting the result of run %s failed", run["run_id"])
 
-    async def _report_failure(self, run, error, *, retryable: bool) -> None:
+    async def _report_failure(self, run, error, *, retryable: bool, readonly_exit=None) -> None:
         try:
-            await self.kernel.fail(run, error, retryable=retryable)
+            await self.kernel.fail(run, error, retryable=retryable, **({'readonly_exit': readonly_exit} if readonly_exit else {}))
         except LeaseLost:
             log.warning("run %s failed after losing its lease", run["run_id"])
         except Exception:   # e.g. the database is out of reach: the lease expires and recovery takes over

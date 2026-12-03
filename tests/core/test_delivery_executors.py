@@ -1,6 +1,8 @@
 """Phase 2d: validation and publish run against real candidate files in a temporary vault."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from assistant_kernel.core import rules
@@ -59,6 +61,11 @@ def write_candidate(settings, task_id, content="# Hello\n", files=None):
 async def test_build_validate_review_publish_writes_the_real_file(kernel, sim, dispatcher, kernel_settings, project_files):
     await _publish(kernel, sim, dispatcher, kernel_settings, None)
     assert (project_files / "docs" / "hello.md").read_text("utf-8") == "# Hello\n"
+    receipt = json.loads(next(project_files.glob("runs/*/publication/publication.json")).read_text("utf-8"))
+    task = await kernel.get_task(receipt["implementation_run_id"])
+    assert receipt["approval_message_id"] == task["approvals"]["release"]["message_id"]
+    assert receipt["review_run_id"] == task["documents"]["review_report"]["run_id"]
+    assert receipt["approval_message_id"] and receipt["review_run_id"]
 
 
 @pytest.mark.parametrize("delete_manifest,lease_loss", [(False, False), (True, False), (False, True)])

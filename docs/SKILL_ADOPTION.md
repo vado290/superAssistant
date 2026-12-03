@@ -42,7 +42,7 @@ All paths and hashes below are examples. This implementation does not enable any
 }
 ```
 
-The maintenance tick reads this configuration; it no longer overwrites existing copies merely because the Kernel version changed.
+The maintenance tick uses this policy for explicitly approved adoption batches. Separately, a change in the Kernel version or template fingerprint can refresh copies whose installation fingerprints still match.
 Initial project creation still seeds templates. An existing removed copy is not reinstalled by adoption.
 Use one release entry per coherent project batch. Different approved targets must not race or silently supersede each other.
 Remove obsolete entries or explicitly defer their batches. Pending/blocked batches do not obstruct normal work.

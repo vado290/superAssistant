@@ -25,4 +25,4 @@ One JSON object only — no code fences and no other text; card text in the user
 or
 {"decision": "upgrade", "item": {"decision": "ask_user | propose_next | relay_pm_questions", "message": "...", "questions": [...], "instruction": "...", "target_stage": "..."}}
 
-Either may also carry (optional): `"propose_new_task": {"goal": "the new task's goal in one sentence", "message": "note for the user"}`, `"profile_observations": ["aspect · observation · the user's words · [user]"]`
+Either may also carry (optional): `"propose_new_task": {"goal": "the new task's goal in one sentence", "message": "note for the user"}`, `"profile_observations": ["aspect@revision · observation · the user's words · [user]"]`

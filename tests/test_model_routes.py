@@ -235,3 +235,83 @@ async def test_bailian_tts_artifact_and_receipt(settings, monkeypatch, valid_aud
         with pytest.raises(ValueError, match='WAV'):
             await model_gateway.call(settings, 'demo', 'narrate', 'tts', {'text': 'hello'})
     assert bool(model_secrets.capability_evidence(settings, route)) == valid_audio
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('capability', ['embedding', 'vision', 'ocr', 'asr'])
+@pytest.mark.parametrize('case', ['valid', 'missing', 'wrong_type', 'bad_entry', 'empty'])
+async def test_generic_capability_receipt(settings, monkeypatch, capability, case):
+    import httpx
+
+    profile = 'checked-model'
+    configure(settings, {'schema_version': 'kernel-models.v2', 'profiles': {profile: {
+        'capability': capability, 'vendor': 'custom_openai', 'model': 'test-model',
+        'base_url': 'https://example.invalid/v1'}}, 'projects': {'p': {'purposes': {'check': profile}}}})
+    model_secrets.put(settings, 'custom_openai', 'fixture', validated=True, base_url='https://example.invalid/v1')
+    route = model_gateway.resolve(settings, 'p', 'check', capability)
+    rows = [{'required': True, 'id': 'M1', 'purpose': 'check', 'profile': profile,
+             'capability': capability, 'vendor': route['provider']}]
+    task = {'kind': 'delivery', 'stage': 'review', 'track': 'full', 'documents': {'solution_design': {'model_plan': rows}}}
+    inputs = {'texts': ['a'], 'image_url': 'https://example.invalid/image', 'audio': 'https://example.invalid/audio'}
+    embedding = capability == 'embedding'
+    key = 'data' if embedding else 'choices'
+    result = [{'embedding': [0.125]}] if embedding else [{'message': {'content': 'hello'}}]
+    if case == 'empty':
+        result = [{'embedding': []}] if embedding else [{'message': {'content': ''}}]
+    raw = {'valid': {key: result}, 'missing': {}, 'wrong_type': {key: {}},
+           'bad_entry': {key: [{}]}, 'empty': {key: result}}[case]
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=raw))
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: client(transport=transport, **kw))
+    valid = case == 'valid' or (case == 'empty' and capability in {'ocr', 'asr'})
+    if valid:
+        receipt = await model_gateway.call(settings, 'p', 'check', capability, inputs)
+        assert receipt['result']['data'] == result
+    else:
+        with pytest.raises(ValueError, match='invalid .* output'):
+            await model_gateway.call(settings, 'p', 'check', capability, inputs)
+    assert bool(model_secrets.capability_evidence(settings, route)) == valid
+    assert model_gateway.resolve(settings, 'p', 'check', capability) == route
+    errors = model_plan.gate_errors(settings, task, ['release'])
+    if valid:
+        assert errors == {}
+    else:
+        assert 'capability test missing' in errors['release']
+
+
+@pytest.mark.parametrize('data', [[], [{'embedding': [1]}], [{'embedding': [True]}] * 2,
+    [{'embedding': [float('inf')]}] * 2, [{'embedding': [1, 2]}, {'embedding': [1]}],
+    [{'index': 0, 'embedding': [1]}] * 2])
+def test_malformed_embedding_batch(data):
+    with pytest.raises(ValueError, match='invalid embedding output'):
+        model_gateway._validated_data({'data': data}, 'embedding', {'texts': ['a', 'b']})
+
+
+@pytest.mark.parametrize('drift', ['endpoint', 'protocol', 'credential', 'unrelated', 'legacy'])
+def test_approved_effective_route(settings, drift):
+    data = {'schema_version': 'kernel-models.v2', 'providers': {'dashscope': {'base_url': 'https://first.invalid/v1'}}}
+    configure(settings, data)
+    model_secrets.put(settings, 'dashscope', 'fixture-1', validated=True)
+    route = models.route(settings, 'chat', profile='chat.economy')
+    model_secrets.capability_evidence(settings, route, success=True)
+    task = {'project_id': 'p', 'track': 'full', 'documents': {'solution_design': {'model_plan': [
+        {'purpose': 'report', 'profile': 'chat.economy', 'capability': 'chat', 'required': True}]}}}
+    frozen = model_plan.release_bindings(settings, task)
+    task['approvals'] = {'release': {'model_bindings': frozen}}
+    if drift == 'legacy':
+        del frozen['identities']
+    elif drift == 'credential':
+        model_secrets.put(settings, 'dashscope', 'fixture-2', validated=True)
+    elif drift == 'unrelated':
+        data['projects'] = {'other': {'purposes': {}}}
+    elif drift == 'endpoint':
+        data['providers']['dashscope']['base_url'] = 'https://second.invalid/v1'
+    else:
+        data['providers']['dashscope']['protocol'] = 'openai_responses'
+    configure(settings, data)
+    if drift == 'unrelated':
+        assert model_plan.activate_release(settings, task, {'run_id': 'r'})['purposes']['report'] == 'chat.economy'
+    else:
+        with pytest.raises(ValueError):
+            model_plan.activate_release(settings, task, {'run_id': 'r'})
+        assert not models.load(settings).get('projects', {}).get('p')

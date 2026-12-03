@@ -252,14 +252,16 @@ async def test_due_jobs_run_once_and_failures_alert(kernel, sim, kernel_settings
     await release(kernel, vault, MANIFEST)
     await jobs.sync_runtime(kernel, kernel_settings)
     async with kernel.db.tx() as c:
-        await c.execute("UPDATE core.jobs SET next_at = now() - interval '3 days' WHERE job_id='daily-report'")
-    assert await jobs.schedule_jobs(kernel) == ["daily-report"]           # three missed days: one run
-    assert await jobs.schedule_jobs(kernel) == []
+        await c.execute("UPDATE core.jobs SET next_at='2026-11-27 00:00:00+00' WHERE job_id='daily-report'")
+    (vault / 'scripts' / 'report.py').write_text("import os\nprint('report ok', os.environ['PLANNED_AT'])\n", 'utf-8')
+    now = datetime(2026, 11, 30, 2, tzinfo=timezone.utc)
+    assert await jobs.schedule_jobs(kernel, now) == ['daily-report']
+    assert await jobs.schedule_jobs(kernel, now) == []
     d = Dispatcher(kernel, {"job": execute_job}, services={"settings": kernel_settings})
     await settle(d)
     row = next(r for r in await jobs.list_jobs(kernel, "p1") if r["job_id"] == "daily-report")
-    assert row["last_status"] == "succeeded" and row["next_at"] > datetime.now(timezone.utc)
-    assert "report ok" in next((vault / "runs" / "jobs" / "daily-report").glob("*.log")).read_text("utf-8")
+    assert row['last_status'] == 'succeeded' and row['next_at'] == datetime(2026, 12, 1, tzinfo=timezone.utc)
+    assert 'report ok 2026-11-30T00:00:00+00:00' in next((vault / "runs" / "jobs" / "daily-report").glob("*.log")).read_text("utf-8")
 
     (vault / "scripts" / "report.py").write_text("import sys\nprint('boom')\nsys.exit(3)\n", "utf-8")
     await jobs.run_now(kernel, "p1", "daily-report")
@@ -422,7 +424,11 @@ async def test_jobs_command_and_service_health(kernel, sim, kernel_settings, vau
     assert "daily-report" in listing and "service `listener`" in listing
     assert "paused" in await gateway.jobs_command("p1", ["pause", "daily-report"])
     assert "paused" in await gateway.jobs_command("p1", [])
-    assert await jobs.schedule_jobs(kernel, datetime.now(timezone.utc) + timedelta(days=2)) == []   # paused
+    due = datetime.now(timezone.utc) + timedelta(days=2)
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.jobs SET next_at=%s WHERE project_id='p1' AND job_id='listener-restart'", (due,))
+    scheduled = await jobs.schedule_jobs(kernel, due)
+    assert scheduled == ["listener-restart"]
     assert "resumed" in await gateway.jobs_command("p1", ["resume", "daily-report"])
     assert "a service cannot be paused" in await gateway.jobs_command("p1", ["pause", "listener"])
     assert "will run now" in await gateway.jobs_command("p1", ["run", "daily-report"])
@@ -456,3 +462,63 @@ async def test_digest_counts_job_runs(kernel, kernel_settings, vault, control):
     digest = await kernel.project_digest("p1")
     assert "Scheduled job daily-report: 1 succeeded, 0 failed" in render_digest(digest)
 
+
+
+@pytest.mark.parametrize('retired', [False, True], ids=['deliver-once', 'retired-before-admission'])
+async def test_agent_due_across_rollback(kernel, gateway, project_files, monkeypatch, retired):
+    from types import SimpleNamespace
+    from assistant_kernel.core import team_mode
+    from assistant_kernel.core.db import all_rows, one
+    from assistant_kernel.core.dispatch import ExecutionContext
+    from assistant_kernel.core.executors import job as executor
+    from .test_gateway import PM_CH
+
+    due = datetime(2026, 11, 27, 1, tzinfo=timezone.utc)
+    latest = datetime(2026, 11, 30, 1, tzinfo=timezone.utc)
+    sha = 'c' * 64
+    spec = {'id': 'weekly', 'type': 'agent', 'entry': 'agents/analyst', 'prompt': 'Report totals',
+            'schedule': {'kind': 'cron', 'expression': '0 9 * * *'}, 'timezone': 'Asia/Shanghai', 'post_result': 'pm'}
+    await jobs.apply_manifest(kernel, 'p1', 'released', {'jobs': [spec], 'services': []})
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.jobs SET next_at=%s WHERE project_id='p1' AND job_id='weekly'", (due,))
+        await c.execute("INSERT INTO core.pilot_threads(project_id,shared_scope,public_background) VALUES ('p1','public','weekly')")
+        await c.execute("INSERT INTO core.pilot_roles(project_id,role_id,config_sha256) VALUES ('p1','analyst',%s)", (sha,))
+    await team_mode.switch(kernel, 'p1', 'draining')
+    assert await jobs.schedule_jobs(kernel, latest) == []
+    assert await jobs.schedule_jobs(kernel, latest) == []
+    async with kernel.db.tx() as c:
+        refusals = await all_rows(c, "SELECT payload FROM core.task_events WHERE kind='job_schedule_refused'")
+        assert [r['payload']['reason'] for r in refusals] == ['team_offline']
+        if retired:
+            await c.execute("UPDATE core.pilot_roles SET active=false WHERE project_id='p1' AND role_id='analyst'")
+    await team_mode.switch(kernel, 'p1', 'legacy')
+    if retired:
+        assert await jobs.schedule_jobs(kernel, latest) == []
+        async with kernel.db.tx() as c:
+            assert (await one(c, "SELECT next_at FROM core.jobs WHERE job_id='weekly'"))['next_at'] == due
+            assert await one(c, "SELECT 1 FROM core.task_events WHERE kind='job_schedule_refused' AND payload->>'reason'='retired_role'")
+            assert not await one(c, "SELECT 1 FROM core.runs WHERE run_type='job'")
+        await gateway.deliver_outbox()
+        assert not gateway.transport.in_channel(PM_CH)
+        return
+
+    assert await jobs.schedule_jobs(kernel, latest) == ['weekly']
+    assert await jobs.schedule_jobs(kernel, latest) == []
+    assert await kernel.claim('pilot', pilot_worker=True, run_types=('job',)) is None
+    run = await kernel.claim('legacy', run_types=('job',))
+    assert datetime.fromisoformat(run['input']['planned_at']) == latest
+    config = SimpleNamespace(agent_id='analyst', config_sha256=sha, role_text='Report totals', skills_text='', strict_job_tools=False)
+    monkeypatch.setattr(executor, 'load_product_agent', lambda *a, **kw: config)
+    async def model(ctx, claimed, agent, prompt, **kwargs):
+        assert claimed['run_id'] == run['run_id'] and agent.agent_id == 'analyst'
+        assert '2026-11-30 09:00, Asia/Shanghai' in prompt
+        return SimpleNamespace(final_text=json.dumps({'outcome':'completed','summary':'Weekly total is 11'}),
+                               usage=SimpleNamespace(model_dump=lambda: {}), metadata={})
+    monkeypatch.setattr(executor, 'call_model', model)
+    result = await execute_job(run, ExecutionContext(kernel, {'settings': kernel.settings}))
+    await kernel.complete(run, result)
+    assert await kernel.claim('legacy', run_types=('job',)) is None
+    await gateway.deliver_outbox()
+    assert await gateway.deliver_outbox() == 0
+    delivered = [m for m in gateway.transport.messages.values() if 'Weekly total is 11' in m['text']]
+    assert [m['channel'] for m in delivered] == [PM_CH]

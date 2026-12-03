@@ -24,6 +24,22 @@ class PromptParts:
         ) if part and part.strip())
 
 
+def pilot_prompt(*, background: str, role_id: str, role_text: str, authority: str,
+                 work_id: str, accepted_state: str, instruction: str, output: str) -> PromptParts:
+    """Render only caller-approved shared material. The caller owns visibility checks."""
+    if not all(value.strip() for value in (background, role_id, role_text, authority, work_id, instruction, output)):
+        raise ValueError('Incomplete project role assignment')
+    return PromptParts(
+        stable_prefix='## Shared project background\n' + background.strip() +
+                      '\n\nPM owns delivery and prepares staffing needs. Supervisor consults and proposes. The user approves appointments. '
+                      'Employees act only within this assignment and report blockers to PM. Kernel enforces scope, registers staff, '
+                      'schedules work and accepts receipts. Return evidence for the current assignment. Kernel accepts the receipt.',
+        dynamic_context=f'## Active role\n{role_id}\n{role_text}\nAuthority: {authority}\n'
+                        f'Work: {work_id}\nAccepted state: {accepted_state}',
+        turn_input=instruction, output_contract=output,
+    )
+
+
 def sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 

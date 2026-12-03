@@ -2,12 +2,13 @@
 name: assistant-user-insight
 description: Read the user — understand the real intent and working habits from the user's words and card actions, adjust questions and solutions to spare the user effort, and record well-founded observations in the requirements document's user-profile observations, archived per project.
 metadata:
-  version: "1.3.0"
+  version: "1.4.0"
   load: {roles: [pm, supervisor]}
   io:
     reads: [user_profile, state_ledger, user_answers]
     writes: [task_contract]
   changelog:
+    - "1.4.0 2026-11-22 Maintain the current project-local working summary with evidence and revision-aware observations."
     - "1.3.0 2026-10-23 Written in English, the skills' source language; observations are written in the user's language (ROUND6, 0.46.0)"
     - "1.2.0 2026-10-20 Added the rule that how far inferences go follows the profile (0.45.7)"
     - "1.1.0 2026-10-19 Spelled out how the profile is written: the requirements document's observations are appended when the requirements are approved or the task ends unapproved; the Supervisor notes preferences and corrections the user stated in conversation (memory improvement, 0.45.5)"
@@ -51,8 +52,7 @@ collaboration smoother than the last.
    (quoting a ledger turn or the user's words).
 3. **Tell a state from a trait**: being in a hurry today is not always being in a hurry; write it as a trait only after it
    has shown several times.
-4. **The user's corrections win**: a correction takes effect at once — act on it this turn; the Supervisor notes
-   "correction: …" in profile_observations.
+4. **The user's corrections win**: act on a clear correction this turn. Record the revised understanding under the existing aspect.
 5. **Several users are kept apart**: the profile has a section per user; never mix different people's traits.
 
 ## How to use it (adjust how you work)
@@ -93,18 +93,24 @@ collaboration smoother than the last.
 
 ## Recording: where the profile comes from
 Kernel appends the following two kinds of observations to `knowledge/user-profile.md` (a section per user, with date and
-source), one line each: `aspect · observation · evidence (turn or the user's words) · [user] or [inferred]`, written in the
-user's language.
+source). Use the current user's summary to cover their intended outcome, stage, constraints, trade-offs, worries,
+expectations and collaboration needs when relevant. Record meaningful changes in the user's language. For each change use
+`aspect@revision · current understanding and practical implication · first-hand evidence · [user]`.
+Copy the exact aspect and revision from the summary. Use a short stable key with `@new` for a new aspect. For synthesis
+or inference use `[inferred]` and cite the user's words or independent task evidence. A past inference is never fresh
+evidence. A guess can guide a reversible decision. Ask only if uncertainty materially changes the outcome.
+Keep a one-task instruction in its ledger. For a known end date append ` [until YYYY-MM-DD]`. To retire an aspect, use
+`[retired]` for its value, with evidence. Preserve unrelated aspects. On resumption check assumptions relevant to the
+next decision. Keep private observations within this project and user. Preferences never expand grants.
 1. **The requirements document's user-profile observations section** (written by the PM, required): only observations
    that are **new or changed** in this task; write "None" (or the word for it in the user's language) if there are none. It is appended when the requirements are
    approved; when the task ends before approval (cancelled, expired) it is appended too, marked "requirements not
    approved" — so keep this section accurate every turn.
 2. **What the Supervisor notes in conversation** (profile_observations in the consult and review_input output): only
    collaboration preferences or corrections the user **stated explicitly**, marked [user]; Kernel tells the user what it
-   noted, and when the user says it is wrong, note "correction: …".
-When reading the profile, the **latest** entry of an aspect wins, and a correction wins over earlier entries. In weekly
-reviews you may propose tidying the profile: merge duplicates, drop outdated entries, turn [inferred] items confirmed
-several times into settled descriptions.
+   noted. For a correction, reuse the affected key and current revision.
+Use the current summary supplied by Kernel. A stale revision cannot replace a newer one. An inference cannot override a
+user statement. At an existing review, overlapping aspects may be consolidated when supported by first-hand evidence.
 
 ## Limits
 - Record only traits that matter for working together. Never record health, religion, politics, family or other sensitive

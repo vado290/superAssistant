@@ -95,7 +95,7 @@ async def test_triage_sees_the_profile(kernel_settings, project_files, fake_harn
     scripts = Scripts()
     d = Dispatcher(kernel, {**scripts.executors(), "triage": execute_triage},
                    services={"settings": kernel_settings, "harness": fake_harness})
-    await kernel.receive("p1", role="pm", text="你好")
+    await kernel.receive("p1", role="pm", text="你好", user_id="u-7")
     fake_harness.script("triage", {"decision": "chat", "reply": "你好"})
     await settle(d)
     assert "喜欢选择题" in fake_harness.calls[-1].prompt

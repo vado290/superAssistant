@@ -283,6 +283,16 @@ def _structured_setup(settings, spec: dict, text: str) -> str:
 
 def capability_evidence(settings, route, *, success=False):
     """Private-store proof bound to public connection and credential revision; never exposes the key."""
+    return _capability_record(settings, route, success=success)[1]
+
+
+def capability_revision(settings, route):
+    """Non-secret store revision plus presence of proof for the current identity."""
+    revision, proof = _capability_record(settings, route, success=False)
+    return revision, bool(proof)
+
+
+def _capability_record(settings, route, *, success):
     import hashlib
     fields = {key: route.get(key) for key in ("provider", "model", "protocol", "base_url", "capability")}
     fields["parameters"] = route.get("spec", {}).get("parameters") or {}
@@ -290,10 +300,10 @@ def capability_evidence(settings, route, *, success=False):
         data = _read(target)
         entry = (data.get("providers") or {}).get(route["provider"])
         if not entry:
-            return None
+            return None, None
         identity = hashlib.sha256(json.dumps({**fields, "credential_revision": entry.get("updated_at"),
             "credential": entry.get("api_key")}, sort_keys=True).encode()).hexdigest()
         if success:
             entry.setdefault("capability_evidence", {})[identity] = {**fields, "verified_at": _now()}
             _write(target, data)
-        return (entry.get("capability_evidence") or {}).get(identity)
+        return entry.get("updated_at"), (entry.get("capability_evidence") or {}).get(identity)

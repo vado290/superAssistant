@@ -52,7 +52,9 @@ async def test_recovery_rechecks_a_renewed_lease(kernel, sim, monkeypatch):
 
     async def renew_before_lock(c, project_id):
         # recover_expired has already scanned the expired row, but has not locked it yet.
-        assert await kernel.heartbeat(run, 3600)
+        assert not await kernel.heartbeat(run, 3600)  # Expired workers cannot renew.
+        async with kernel.db.tx() as other:
+            await other.execute("UPDATE core.runs SET lease_until=now()+interval '1 hour' WHERE run_id=%s", (run["run_id"],))
         renewed.append(True)
         await real_lock(c, project_id)
 

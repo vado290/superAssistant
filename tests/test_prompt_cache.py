@@ -24,6 +24,21 @@ def test_prompt_parts_keep_stable_prefix_first_and_hash_only_metadata():
     assert "ROLE" not in json.dumps(meta)
 
 
+def test_pilot_public_prefix_survives_role_and_work_changes():
+    from assistant_kernel.core.prompt_cache import pilot_prompt
+    args = dict(background='Public charter v1', role_id='analyst', role_text='Weekly analyst',
+                authority='read', work_id='weekly', accepted_state='Metric V3', instruction='List exceptions',
+                output='Return a versioned receipt')
+    first = pilot_prompt(**args)
+    second = pilot_prompt(**(args | dict(role_id='build', role_text='Builder', authority='candidate-write',
+                                         work_id='display', accepted_state='Layout V1')))
+    assert first.stable_prefix == second.stable_prefix
+    assert first.render().startswith(first.stable_prefix)
+    assert second.render().startswith(first.stable_prefix)
+    assert 'Metric V3' in first.render() and 'Metric V3' not in second.render()
+    assert 'candidate-write' in second.render() and 'candidate-write' not in first.render()
+
+
 def test_prompt_cache_rejects_unmatched_prefix():
     meta = from_prompt("MUTABLE\n\nROLE", "ROLE")
     assert meta["prompt_cache"]["stable_prefix_match"] is False

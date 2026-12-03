@@ -59,3 +59,27 @@ def test_document_hash_mismatch_is_rejected(tmp_path: Path) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError):
         service.read("demo", ref)
+
+
+def test_revision_temp_fits_final_path(tmp_path: Path, monkeypatch) -> None:
+    # A valid final path may be right at the Windows path-length limit.
+    replace = Path.replace
+    writes = []
+
+    def check_replace(source, target):
+        if target.parent.name == "revisions":
+            assert source.parent == target.parent
+            assert len(source.name) <= len(target.name)
+            writes.append(target)
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", check_replace)
+    service = TaskDocumentService(settings_for(tmp_path))
+    ref = service.write_revision(
+        project_id="demo", task_id="weekly", document_kind="implementation_report",
+        document_schema="implementation-report.v1", payload={"markdown": "Weekly V3"},
+        status="draft", actor_type="project_role", actor_id="analyst",
+        run_id="weekly", reason="candidate submission",
+    )
+    assert len(writes) == 1
+    assert service.read("demo", ref)["payload"]["markdown"] == "Weekly V3"

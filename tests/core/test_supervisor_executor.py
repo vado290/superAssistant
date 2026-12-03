@@ -107,3 +107,86 @@ async def test_invalid_supervisor_output_is_retried(kernel, sim, dispatcher, fak
     fake_harness.script("supervisor", {"decision": "jump_to_build"}, propose("requirements"))
     await settle(dispatcher)
     assert (await sim.item("p1", task_id))["kind"] == "next_step"
+
+
+async def test_consult_reads_current_sealed_scripts_without_dispatching_work(
+        kernel, sim, dispatcher, fake_harness, kernel_settings, tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import os
+    import sys
+
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+    from psycopg.types.json import Jsonb
+    from uuid import uuid4
+    from assistant_kernel.core.executors.common import write_document
+    from .test_delivery_executors import write_candidate
+    from .test_scoped_tools_core import payload
+
+    tid = (await kernel.receive('p1', role='pm', text='Prepare the gateway scripts'))['task_id']
+    fake_harness.script('supervisor', propose('requirements'))
+    await settle(dispatcher)
+    original_turn = fake_harness.run_turn
+
+    async def consult(request):
+        assert request.scope_context['KERNEL_SCOPE_TASK_ID'] == str(tid)
+        assert 'read_task_candidate' in request.scoped_tools
+        config = {'invocation_id': request.invocation_id, 'scope_context': request.scope_context,
+                  'scoped_tools': list(request.scoped_tools),
+                  'control_environment': {'ASSISTANT_DATA_ROOT': str(kernel_settings.data_root),
+                                          'POSTGRES_DB': kernel_settings.postgres_database},
+                  'receipt_path': str(tmp_path / 'consult-receipt.json')}
+        raw = json.dumps(config).encode()
+        private = tmp_path / 'consult-mcp.json'
+        private.write_bytes(raw)
+        env = {**os.environ, 'KERNEL_MCP_CONFIG_PATH': str(private),
+               'KERNEL_MCP_CONFIG_SHA256': hashlib.sha256(raw).hexdigest()}
+        server = StdioServerParameters(command=sys.executable, args=['-m', 'assistant_kernel.core.tools'], env=env)
+        async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
+            await session.initialize()
+            await session.call_tool('get_authorized_workspace', {})
+            manifest = payload(await session.call_tool('read_task_candidate', {}))
+            lines = [f"候选 {manifest['bundle_sha']}"]
+            for item in manifest['files']:
+                uri = item['target_uri']
+                if uri.endswith('.py'):
+                    source = payload(await session.call_tool('read_task_candidate', {'target_uri': uri}))
+                    assert source['bundle_sha'] == manifest['bundle_sha'] and source['target_uri'] == uri
+                    lines.append(f"{uri} {source['text'].splitlines()[0]}")
+        fake_harness.script('supervisor', {'reply': '\n'.join(lines)})
+        return await original_turn(request)
+
+    monkeypatch.setattr(fake_harness, 'run_turn', consult)
+
+    async def runs():
+        async with kernel.db.tx() as c:
+            return {tuple(row[key] for key in ('run_id', 'run_type', 'purpose', 'status'))
+                    for row in await (await c.execute('SELECT run_id,run_type,purpose,status FROM core.runs '
+                                                      'WHERE project_id=%s', ('p1',))).fetchall()}
+
+    versions = [{'gateway/feed.py': '# Receive daily bars'},
+                {'gateway/feed.py': '# Receive minute bars', 'gateway/capture.py': '# Save confirmed ticks'}]
+    for scripts in versions:
+        files = {name: text + '\npass\n' for name, text in scripts.items()}
+        digest = write_candidate(kernel_settings, str(tid), files={**files, 'notes.txt': 'Not a script'})
+        report = write_document(kernel_settings, 'p1', str(tid), str(uuid4()), 'implementation_report',
+                                {'markdown': 'Sealed candidate', 'bundle_sha': digest}, 'pm')
+        async with kernel.db.tx() as c:
+            await c.execute("UPDATE core.tasks SET documents=jsonb_set(documents,'{implementation_report}',%s) "
+                            'WHERE task_id=%s', (Jsonb({**report, 'bundle_sha': digest}), tid))
+        before = await sim.task(tid)
+        card = await sim.item('p1', tid)
+        baseline = await runs()
+        await kernel.receive('p1', role='supervisor', text=f'请列出当前候选 {digest} 的所有脚本、路径和首行注释。')
+        await settle(dispatcher)
+        answer = (await sim.outbound('p1'))[-1]['body']['text'].splitlines()
+        assert answer[0] == f'候选 {digest}'
+        assert sorted(answer[1:]) == sorted(f'workspace://project/{name} {text}' for name, text in scripts.items())
+        new_run, = await runs() - baseline
+        assert new_run[1:] == ('supervisor', 'consult', 'succeeded')
+        after = await sim.task(tid)
+        for key in ('stage', 'state', 'state_revision', 'documents'):
+            assert after[key] == before[key]
+        assert (await sim.item('p1', tid))['item_id'] == card['item_id']
+        await sim.assert_consistent()

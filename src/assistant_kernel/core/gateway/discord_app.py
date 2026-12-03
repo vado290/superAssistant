@@ -8,7 +8,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import aiohttp
 import discord
@@ -16,6 +16,7 @@ from discord import app_commands
 
 from assistant_kernel.config import KernelSettings
 from assistant_kernel.core import i18n
+from assistant_kernel.core.gateway import card_details, run_activity
 from assistant_kernel.core.gateway.config import GatewayConfig, bot_token, load_gateway_config
 from assistant_kernel.core.gateway.service import GatewayService, Reply
 from assistant_kernel.core.kernel import Kernel
@@ -27,8 +28,8 @@ MODAL_ACTIONS = ("answer:", "revise")
 WAIT_SECONDS = 15
 
 
-# Only Answer's initial response inherits this deadline. Retrying connect() cannot replay a POST.
-_answer_deadline = ContextVar("answer_connect_deadline", default=None)
+# Only initial interaction callbacks inherit this deadline. Retrying connect() cannot replay a POST.
+_answer_deadline = ContextVar('answer_connect_deadline', default=None)
 
 
 class AnswerConnector(aiohttp.TCPConnector):
@@ -40,13 +41,42 @@ class AnswerConnector(aiohttp.TCPConnector):
         for attempt in range(2):
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise asyncio.TimeoutError("Answer connection deadline elapsed")
+                raise asyncio.TimeoutError('Answer connection deadline elapsed')
             budget = min(1.0, remaining) if attempt == 0 else remaining
             try:
                 return await asyncio.wait_for(super().connect(req, traces, timeout), budget)
             except asyncio.TimeoutError:
                 if attempt:
                     raise
+
+
+def response_budget(interaction):
+    age = max(0, (discord.utils.utcnow() - interaction.created_at).total_seconds())
+    return max(0, 2.8 - age)
+
+
+async def initial_response(interaction, callback, *args, bound_ack=False, **kwargs):
+    budget = response_budget(interaction)
+    if budget <= 0:
+        return False
+    marker = _answer_deadline.set(asyncio.get_running_loop().time() + budget)
+    try:
+        request = callback(*args, **kwargs)
+        if bound_ack:
+            # A lost defer response must not hold the business submission in discord.py's HTTP retries.
+            await asyncio.wait_for(request, budget)
+        else:
+            # send_modal registers the form when HTTP returns; do not cancel it after sending.
+            await request
+        return True
+    except discord.NotFound as exc:
+        if exc.code != 10062:
+            raise
+    except (asyncio.TimeoutError, aiohttp.ClientConnectionError):
+        pass
+    finally:
+        _answer_deadline.reset(marker)
+    return False
 
 
 class CoreButton(discord.ui.DynamicItem[discord.ui.Button],
@@ -67,8 +97,9 @@ class CoreButton(discord.ui.DynamicItem[discord.ui.Button],
 
 class CoreModal(discord.ui.Modal):
     def __init__(self, client: "CoreDiscordClient", spec: dict[str, Any]):
-        super().__init__(title=spec["title"][:45], custom_id=spec["custom_id"][:100], timeout=1800)
+        super().__init__(title=spec["title"][:45], timeout=1800)
         self.client_ref, self.inputs = client, {}
+        self.card_route = spec["custom_id"]
         for field in spec["fields"][:5]:
             text_input = discord.ui.TextInput(
                 label=field["label"][:45] or i18n.t("card.answer"), required=field["required"],
@@ -80,17 +111,60 @@ class CoreModal(discord.ui.Modal):
             self.add_item(text_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        # Snapshot this form before yielding. Each opening has a distinct Discord modal ID.
+        values = {key: str(item.value or "") for key, item in self.inputs.items()}
+        acknowledged = await initial_response(interaction, interaction.response.defer, bound_ack=True,
+                                              ephemeral=True, thinking=True)
+        if not acknowledged:
+            log.warning("Modal acknowledgement unavailable id=%s age_ms=%d", interaction.id,
+                        (discord.utils.utcnow() - interaction.created_at).total_seconds() * 1000)
         try:
             reply = await self.client_ref.service.on_modal(
                 channel_id=str(interaction.channel_id), user_id=str(interaction.user.id),
-                interaction_id=str(interaction.id), custom_id=self.custom_id,
-                values={key: str(item.value or "") for key, item in self.inputs.items()})
-        except Exception:
-            log.exception("modal %s failed", self.custom_id)
+                interaction_id=str(interaction.id), custom_id=self.card_route, values=values)
+        except Exception as exc:
+            # A model setup error or transport URL can contain sensitive input.
+            log.error("Modal processing failed id=%s type=%s", interaction.id, type(exc).__name__)
             reply = Reply(i18n.t("discord.error_reply"))
-        await interaction.followup.send(reply.text or i18n.t("done.default"),
-                                        ephemeral=True)
+        text = reply.text or i18n.t("done.default")
+        if acknowledged:
+            try:
+                await interaction.followup.send(text, ephemeral=True)
+                return
+            except (discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientConnectionError):
+                pass
+        # A late HTTP callback cannot be repaired. The submitting user can still receive the outcome.
+        try:
+            await interaction.user.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientConnectionError) as exc:
+            log.warning("Private modal receipt unavailable id=%s type=%s", interaction.id, type(exc).__name__)
+
+
+class NewTaskModal(discord.ui.Modal):
+    def __init__(self, client, project_id: str):
+        super().__init__(title=i18n.t("discord.new_title"), timeout=300)
+        self.client_ref, self.project_id = client, project_id
+        self.goal = discord.ui.TextInput(label=i18n.t("discord.new_field"), style=discord.TextStyle.paragraph,
+                                         required=True, max_length=1800)
+        self.add_item(self.goal)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        project = await self.client_ref.pm_command_project(interaction)
+        if project is None:
+            return
+        goal = str(self.goal.value).strip()
+        if project != self.project_id or not goal:
+            await interaction.response.send_message(i18n.t("discord.reopen_new"), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            task = await self.client_ref.kernel.create_task(project, goal=goal, origin="user",
+                idempotency_key=f"discord:new:{interaction.id}", source_ref=f"discord:{interaction.channel_id}:{interaction.id}")
+            reply = i18n.t("discord.new_receipt", task=task["task_id"])
+        except Exception:
+            log.exception("Discord new task submission failed")
+            reply = i18n.t("discord.command_error")
+        await interaction.followup.send(reply, ephemeral=True)
 
 
 class DiscordTransport:
@@ -138,6 +212,15 @@ class DiscordTransport:
         await message.edit(content=content, attachments=attachments, view=self._view(buttons),
                            allowed_mentions=discord.AllowedMentions.none())
 
+    async def refresh_card(self, channel_id, message_id, body):
+        channel = await self._channel(channel_id)
+        message = channel.get_partial_message(int(message_id))
+        try:
+            await message.edit(content=body['text'], view=self._view(body['buttons']),
+                               allowed_mentions=discord.AllowedMentions.none())
+        except discord.NotFound:
+            return
+
     def link(self, channel_id, message_id=None) -> str:
         base = f"https://discord.com/channels/{self.guild_id}/{channel_id}"
         return f"{base}/{message_id}" if message_id else base
@@ -155,6 +238,8 @@ class CoreDiscordClient(discord.Client):
         self.token = token_source(config) if token_source else None
         self.config_mtime = config_path.stat().st_mtime if config_path and config_path.is_file() else None
         self.service = GatewayService(kernel, config, DiscordTransport(self, config.guild_id))
+        self.activity_messages = {}
+        self._modal_retry_notices = {}
         self.tree = app_commands.CommandTree(self)
         self._register_commands()
 
@@ -163,17 +248,69 @@ class CoreDiscordClient(discord.Client):
         self.http.connector = AnswerConnector(limit=0)
         await super().login(token)
 
+    async def pm_command_project(self, interaction: discord.Interaction) -> str | None:
+        route = self.config.route(str(interaction.channel_id))
+        if (str(interaction.guild_id) == self.config.guild_id and route and route[1] == "pm"
+                and self.config.allowed(str(interaction.user.id))):
+            return route[0]
+        await interaction.response.send_message(i18n.t("discord.pm_only"), ephemeral=True)
+        return None
+
     def _register_commands(self) -> None:
+        # Keep the legacy names and option signature: shared bots do not sync the remote menu.
+        @self.tree.command(name="new", description=i18n.t("discord.cmd_new"))
+        async def new(interaction: discord.Interaction):
+            project = await self.pm_command_project(interaction)
+            if project is not None:
+                await interaction.response.send_modal(NewTaskModal(self, project))
 
-        @self.tree.command(name="status", description=i18n.t("discord.cmd_status"))
-        async def status(interaction: discord.Interaction):
-            await interaction.response.send_message(await self.service.status_text(str(interaction.channel_id)),
-                                                    ephemeral=True)
+        @self.tree.command(name="goal", description=i18n.t("discord.cmd_goal"))
+        async def goal_command(interaction: discord.Interaction, goal: str | None = None):
+            project = await self.pm_command_project(interaction)
+            if project is None:
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            channel = str(interaction.channel_id)
+            try:
+                if goal and goal.strip():
+                    reply = i18n.t("discord.goal_read_only")
+                else:
+                    reply = await self.service.status_text(channel)
+            except Exception:
+                log.exception("Discord goal command failed")
+                reply = i18n.t("discord.command_error")
+            await interaction.followup.send(reply, ephemeral=True)
 
-        @self.tree.command(name="pending", description=i18n.t("discord.cmd_pending"))
-        async def pending(interaction: discord.Interaction):
-            await interaction.response.send_message(await self.service.pending_text(str(interaction.channel_id)),
-                                                    ephemeral=True)
+        def simple(name):
+            async def callback(interaction: discord.Interaction):
+                await self._project_command(interaction, name)
+            self.tree.command(name=name, description=i18n.t('discord.cmd_' + name))(callback)
+
+        for name in ('status', 'pending'):
+            simple(name)
+        if self.config.shared_bot:
+            for name in ('binding', 'whoami', 'help', 'pm', 'prompt', 'stage', 'why', 'kernel-status'):
+                simple(name)
+
+            @self.tree.command(name='audit', description=i18n.t('discord.cmd_audit'))
+            async def audit(interaction: discord.Interaction, mode: Literal['quick', 'full'] = 'full'):
+                await self._project_command(interaction, 'audit', mode)
+
+            @self.tree.command(name='resume', description=i18n.t('discord.cmd_resume'))
+            async def resume(interaction: discord.Interaction, run_id: str | None = None):
+                await self._project_command(interaction, 'resume', run_id)
+
+            @self.tree.command(name='supervisor', description=i18n.t('discord.cmd_supervisor'))
+            async def supervisor(interaction: discord.Interaction, question: str | None = None):
+                await self._project_command(interaction, 'supervisor', question)
+
+            def binding_command(name):
+                async def callback(interaction: discord.Interaction, project_id: str):
+                    await self._project_command(interaction, name, project_id)
+                self.tree.command(name=name, description=i18n.t('discord.cmd_binding_admin'))(callback)
+
+            for name in ('bind_project', 'unbind_project'):
+                binding_command(name)
 
         @self.tree.command(name="cancel", description=i18n.t("discord.cmd_cancel"))
         @app_commands.describe(confirm=i18n.t("discord.cmd_cancel_confirm"))
@@ -186,6 +323,70 @@ class CoreDiscordClient(discord.Client):
             await interaction.followup.send(
                 await self.service.cancel_active(str(interaction.channel_id), str(interaction.user.id)), ephemeral=True)
 
+    async def _project_command(self, interaction, name, value=None):
+        channel = str(interaction.channel_id)
+        if str(interaction.guild_id) != self.config.guild_id or not self.config.allowed(str(interaction.user.id)):
+            await interaction.response.send_message(i18n.t('cmd.no_permission'), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        route = self.config.route(channel)
+        try:
+            if name in ('bind_project', 'unbind_project'):
+                text = i18n.t('discord.managed_binding')
+            elif not route:
+                text = i18n.t('cmd.no_project')
+            else:
+                text = await self._project_reply(interaction, name, value, route)
+        except Exception:
+            log.exception('Discord /%s failed', name)
+            text = i18n.t('discord.command_error')
+        kwargs = {}
+        if len(text) > 1900:
+            kwargs['file'] = discord.File(io.BytesIO(text.encode('utf-8')), filename='report.txt')
+            text = text[:1800] + '\n' + i18n.t('card.long')
+        await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
+
+    async def _project_reply(self, interaction, name, value, route):
+        project, role = route
+        channel = str(interaction.channel_id)
+        channels = self.config.projects[project]
+        if name == 'help':
+            return '\n'.join(f'/{cmd.name} — {cmd.description}' for cmd in self.tree.get_commands() if cmd.name != 'cancel')
+        if name in ('binding', 'whoami'):
+            return i18n.t('discord.route', project=project, role=role)
+        if name == 'pm':
+            return f'<#{channels.pm_channel_id}>'
+        if name == 'supervisor':
+            if not (value or '').strip():
+                return f'<#{channels.supervisor_channel_id}>'
+            await self.kernel.receive(project, role='supervisor', text=value.strip(), channel='discord',
+                                      chat_id=channels.supervisor_channel_id, user_id=str(interaction.user.id),
+                                      external_event_id=f'supervisor:{interaction.id}')
+            return i18n.t('discord.consult_sent', channel=channels.supervisor_channel_id)
+        if name in ('resume', 'pending'):
+            cards = await self.service.pending_text(channel)
+            return (i18n.t('discord.resume_cards') + '\n' if name == 'resume' else '') + cards
+        if name == 'prompt':
+            card = await self.kernel.card(project)
+            plans = [item['content']['instruction'] for item in (card or {}).get('items', []) if item['kind'] == 'next_step']
+            return '\n\n'.join(plans) or i18n.t('discord.no_plan')
+        status = await self.service.status_text(channel)
+        if name == 'why':
+            return status + '\n' + await self.service.pending_text(channel)
+        if name == 'kernel-status':
+            runs = await run_activity.rows(self.kernel, [project], latest=True)
+            details = [await run_activity.describe(self.kernel, row, channels.supervisor_channel_id) for row in runs]
+            return status + '\n' + ('\n\n'.join(details) or i18n.t('discord.no_runs'))
+        if name == 'audit':
+            digest = await self.kernel.project_digest(project)
+            failed = sum(r['n'] for r in digest['failures'])
+            summary = i18n.t('discord.audit_summary', days=digest['days'], tasks=len(digest['tasks']),
+                             actions=len(digest['card_actions']), failed=failed)
+            if value == 'full':
+                summary += '\n' + await self.service.iterations_text(project, [str(digest['days'])])
+            return status + '\n' + summary
+        return status  # /status and /stage
+
     async def setup_hook(self) -> None:
         self.add_dynamic_items(CoreButton)
         if not self.config.shared_bot:  # syncing would replace a shared bot's legacy slash commands
@@ -195,6 +396,49 @@ class CoreDiscordClient(discord.Client):
         for project_id in self.config.projects:
             await self.kernel.ensure_project(project_id)
         self.loop.create_task(self._pump())
+        self.loop.create_task(self._activity_loop())
+
+    async def _activity_loop(self):
+        await self.wait_until_ready()
+        while not self.is_closed():
+            try:
+                await self._sync_activity()
+            except Exception:
+                log.exception('Discord progress update failed')
+            await asyncio.sleep(15)
+
+    async def _sync_activity(self):
+        rows = await run_activity.rows(self.kernel, self.config.projects, self.activity_messages)
+        for row in rows:
+            rid = row['run_id']
+            channels = self.config.projects.get(row['project_id'])
+            if channels is None:
+                continue
+            previous = self.activity_messages.get(rid)
+            text = await run_activity.describe(self.kernel, row, channels.supervisor_channel_id)
+            if previous and previous[1] == text:
+                continue
+            channel = self.get_channel(int(channels.pm_channel_id))
+            if channel is None or str(channel.guild.id) != self.config.guild_id:
+                continue
+            try:
+                if previous and previous[0].channel.id == channel.id:
+                    message = previous[0]
+                    await message.edit(content=text, allowed_mentions=discord.AllowedMentions.none())
+                else:
+                    view = discord.ui.View(timeout=None)
+                    view.add_item(CoreButton(str(rid), 'activity', '运行详情'))
+                    message = await channel.send(text, view=view, allowed_mentions=discord.AllowedMentions.none())
+            except discord.NotFound:
+                self.activity_messages.pop(rid, None)
+                continue
+            except discord.HTTPException as error:
+                log.warning('Discord progress update for %s: HTTP %s', rid, error.status)
+                continue
+            if row['status'] in ('succeeded', 'failed', 'cancelled'):
+                self.activity_messages.pop(rid, None)
+            else:
+                self.activity_messages[rid] = message, text
 
     async def _pump(self) -> None:
         """Deliver outbound messages and keep cards in sync; send reminders once a minute."""
@@ -248,27 +492,103 @@ class CoreDiscordClient(discord.Client):
                                       attachments=[{"filename": a.filename, "size": a.size, "url": a.url}
                                                    for a in message.attachments])
 
+    async def show_detail(self, interaction, identity, action, selection=None):
+        activity = action in ('activity', 'activity_refresh')
+        refresh = action == 'activity_refresh'
+        if refresh and not (interaction.message and interaction.message.flags.ephemeral):
+            await interaction.response.send_message(i18n.t('gw.no_permission'), ephemeral=True)
+            return
+        if refresh:
+            # Deferred component update targets the existing ephemeral detail message.
+            await interaction.response.defer(thinking=False)
+        else:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+        kwargs = {'allowed_mentions': discord.AllowedMentions.none()}
+        route = self.config.route(str(interaction.channel_id))
+        try:
+            if (str(interaction.guild_id) != self.config.guild_id or not self.config.allowed(str(interaction.user.id))
+                    or not route or route[1] != ('pm' if activity else 'supervisor')):
+                text = i18n.t('gw.no_permission')
+            elif activity:
+                text = await run_activity.detail_text(self.kernel, route[0], identity)
+                text += f'\n查询时间 <t:{int(time.time())}:T>'
+                view = discord.ui.View(timeout=None)
+                view.add_item(CoreButton(identity, 'activity_refresh', '刷新'))
+                kwargs['view'] = view
+            else:
+                _, item = await self.service._item(route[0], identity)
+                if item and item.get('target', {}).get('kind') == 'task':
+                    task = await self.kernel.get_task(item['target']['id'])
+                    item = card_details.with_recovered_design(
+                        self.kernel.settings, route[0], item, task)
+                if item and action == 'design' and card_details.design_sha(item):
+                    markdown = await asyncio.to_thread(card_details.read_design, self.kernel.settings, route[0], item)
+                    text = f'设计版本 `{card_details.design_sha(item)[:12]}`\n{markdown}'
+                elif action == 'design' or not item or not card_details.contract_sha(item):
+                    text = i18n.t('gw.stale')
+                elif action == 'instruction':
+                    text = item['content']['instruction']
+                else:
+                    markdown = await asyncio.to_thread(card_details.read_contract, self.kernel.settings, route[0], item)
+                    entries = card_details.clauses(markdown)
+                    version = card_details.contract_sha(item)[:12]
+                    if selection or not entries:
+                        body = markdown if not entries or selection == '全文' else entries[selection]
+                        text = f'送审版本 `{version}`\n{body}'
+                    else:
+                        text = f'送审版本 `{version}` · 选择条款查看原文。'
+                        view = discord.ui.View(timeout=300)
+                        menu = discord.ui.Select(placeholder='查看条款', options=[discord.SelectOption(label=k) for k in [*list(entries)[:24], '全文']])
+                        async def choose(click):
+                            await self.show_detail(click, identity, 'contract', menu.values[0])
+                        menu.callback = choose
+                        view.add_item(menu)
+                        kwargs['view'] = view
+        except Exception:
+            log.exception('read-only Discord detail unavailable for %s', identity)
+            text = '无法核对这一版本的详情，请重新打开当前卡片。'
+        if len(text) > 1900:
+            kwargs['file'] = discord.File(io.BytesIO(text.encode('utf-8')), filename='solution-design.md' if action == 'design' else 'detail.md')
+            text = text[:1750] + '\n完整内容见附件。'
+        if refresh:
+            file = kwargs.pop('file', None)
+            await interaction.edit_original_response(content=text, attachments=[file] if file else [], **kwargs)
+        else:
+            await interaction.followup.send(text, ephemeral=True, **kwargs)
+
+    async def _offer_modal_retry(self, interaction, custom_id):
+        channel = str(interaction.channel_id)
+        route = self.config.route(channel)
+        if not route or not self.config.allowed(str(interaction.user.id)):
+            return
+        now = asyncio.get_running_loop().time()
+        previous_id, previous_time = self._modal_retry_notices.get(channel, (None, 0))
+        if previous_id == custom_id and now - previous_time < 60:
+            return
+        self._modal_retry_notices[channel] = (custom_id, now)
+        _, item_id, action = custom_id.split(":", 2)
+        _, item = await self.service._item(route[0], item_id)
+        if item is None:
+            return
+        from assistant_kernel.core.gateway.render import button
+        await self.service.transport.send(channel, i18n.t("discord.modal_retry"),
+            [button(item_id, action, i18n.t("discord.reopen_form"))])
+
     async def handle_button(self, interaction: discord.Interaction, custom_id: str) -> None:
         action = custom_id.split(":", 2)[2]
+        if action in ('activity', 'activity_refresh', 'contract', 'instruction', 'design'):
+            await self.show_detail(interaction, custom_id.split(':')[1], action)
+            return
         if action.startswith(MODAL_ACTIONS):
             reply: Reply = await self.service.on_button(
                 channel_id=str(interaction.channel_id), user_id=str(interaction.user.id),
                 interaction_id=str(interaction.id), custom_id=custom_id)
             if reply.modal:
                 modal = CoreModal(self, reply.modal)
-                if not action.startswith("answer:"):
-                    await interaction.response.send_modal(modal)
-                    return
-                age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
-                deadline = asyncio.get_running_loop().time() + 2.6 - max(age, 0)
-                marker = _answer_deadline.set(deadline)
-                try:
-                    await interaction.response.send_modal(modal)
-                except (asyncio.TimeoutError, discord.NotFound):
-                    # Interaction URLs contain tokens. Keep them out of error logs.
-                    log.warning("Answer modal unavailable for interaction %s", interaction.id)
-                finally:
-                    _answer_deadline.reset(marker)
+                if not await initial_response(interaction, interaction.response.send_modal, modal):
+                    log.warning("Modal open unavailable id=%s age_ms=%d", interaction.id,
+                                (discord.utils.utcnow() - interaction.created_at).total_seconds() * 1000)
+                    await self._offer_modal_retry(interaction, custom_id)
             else:
                 await interaction.response.send_message(
                     reply.text or i18n.t("done.default"), ephemeral=True)

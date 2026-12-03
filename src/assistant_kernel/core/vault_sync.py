@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ async def sync_vaults(kernel, settings) -> dict[str, int]:
     done = {}
     for name, step in (("archived", _archive_backgrounds), ("unapproved", _archive_unapproved),
                        ("profile", _apply_profile_observations), ("seed_shared", _seed_shared), ("shared", _apply_shared),
-                       ("worktrees", _remove_worktrees), ("templates", _sync_templates), ("imported", _import_commits),
+                       ("role_archives", _sync_role_archives), ("worktrees", _remove_worktrees), ("templates", _sync_templates), ("imported", _import_commits),
                        ("push", _push_repositories)):
         try:
             done[name] = await step(kernel, settings)
@@ -91,16 +92,35 @@ def append_archive(path: Path, marker: str, heading: str, body: str) -> bool:
 def append_profile(path: Path, user: str, marker: str, heading: str, body: str) -> bool:
     """Add one dated observation to the user's section of knowledge/user-profile.md; False when already there.
     The user's section is "User <id>"; an older profile's "用户 <id>" section is used when it exists."""
+    import fcntl
+    lock = path.parent.parent / 'runtime' / 'profile.lock'
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open('a') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        return _append_profile_locked(path, user, marker, heading, body)
+
+
+def _append_profile_locked(path, user, marker, heading, body):
     text = path.read_text("utf-8") if path.is_file() else i18n.t("files.profile_header")
     if marker in text:
         return False
-    section = i18n.t("files.user_section", user=user)
-    if skills.section_bounds(text.splitlines(), f"用户 {user}"):   # profiles written before ROUND6
-        section = f"用户 {user}"
-    entry = f"### {heading} <!-- {marker} -->\n\n{body.strip()}"
-    text = skills.replace_section(text, section, (skills.section_text(text, section) + "\n\n" + entry).strip())
+    from assistant_kernel.core.profile import user_bounds
+    if not user or len(user.splitlines()) != 1 or user != user.strip():
+        return False
+    lines = text.splitlines()
+    bounds = user_bounds(lines, user)
+    # Observations are data. Embedded Markdown headings must never create user sections.
+    body = '\n'.join('- ' + line if line.lstrip().startswith('#') else line for line in body.splitlines())
+    entry = f"### {' '.join(heading.splitlines())} <!-- {marker} -->\n\n{body.strip()}"
+    if bounds:
+        lines[bounds[1]:bounds[1]] = ['', entry, '']
+    else:
+        lines.extend(['', f'## User {user}', '', entry])
+    text = '\n'.join(lines).rstrip() + '\n'
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, "utf-8", newline="\n")
+    pending = path.with_suffix('.pending')
+    pending.write_text(text, "utf-8", newline="\n")
+    pending.replace(path)
     return True
 
 
@@ -454,10 +474,13 @@ async def _sync_templates(kernel, settings) -> int:
     from assistant_kernel.core.skill_updates import WRITING, list_updates, maintain
     changed = 0
     fingerprint = await asyncio.to_thread(skills.template_fingerprint)
+    rollout_project = os.environ.get('CORE_TEAM_PROJECT', '').strip()
     for project_id in await kernel.active_projects():
+        if rollout_project and project_id != rollout_project:
+            continue
         vault = _vault(settings, project_id)
         record = skills.offered(vault) or {}
-        if record.get("kernel_version") == __version__ and record.get("template_fingerprint") == fingerprint:
+        if record.get("kernel_version") == __version__ and record.get("template_fingerprint") == fingerprint and 'offered_roles' in record:
             continue
         if any(row["status"] in WRITING for row in await list_updates(kernel, project_id, 100)):
             continue   # an adoption batch is writing this project's skills: next tick
@@ -471,7 +494,7 @@ async def _sync_templates(kernel, settings) -> int:
             configured = configured | {"routing", "project_management", "shared_context"}
         result = await asyncio.to_thread(skills.sync_templates, vault, configured,
                                          __version__, project_kind)
-        if result["installed"] or result["refreshed"]:
+        if result["installed"] or result["refreshed"] or result.get('definitions'):
             changed += 1
             try:
                 await asyncio.to_thread(projectgit.commit_paths, vault, ["agents"],
@@ -482,3 +505,38 @@ async def _sync_templates(kernel, settings) -> int:
             await event(c, project_id, "skills_synced", kernel_version=__version__, **result)
     return changed + await maintain(kernel)
 
+
+
+async def _sync_role_archives(kernel, settings) -> int:
+    """Project approved lessons into each role's private Markdown memory file."""
+    import tempfile
+    from assistant_kernel.core import role_memory
+    from assistant_kernel.core.db import lock_project
+    async with kernel.db.tx() as c:
+        projects = await all_rows(c, '''SELECT project_id FROM core.projects
+            WHERE settings->'role_memory' IN ('true'::jsonb, '"markdown"'::jsonb)''')
+    count = 0
+    for entry in projects:
+        project = entry['project_id']
+        async with kernel.db.tx() as c:
+            await lock_project(c, project)
+            mode = await role_memory.storage_mode(c, project)
+            if not mode:
+                continue
+            historical_roles = ("SELECT payload->>'role' FROM core.task_events WHERE project_id=%s AND kind='role_lesson_approved'"
+                                if mode == 'markdown' else 'SELECT role_id FROM core.role_memory_items WHERE project_id=%s')
+            roles = await all_rows(c, f'''SELECT role_id FROM core.pilot_roles WHERE project_id=%s AND active
+                UNION {historical_roles} UNION SELECT 'pm' UNION SELECT 'supervisor' ''', (project, project))
+            for role_row in roles:
+                role = role_row['role_id']
+                rows = await role_memory.approved_rows(c, project, role, mode)
+                path = role_memory.archive_path(settings, project, role)
+                text = role_memory.render_archive(role, rows)
+                if role_memory.read_archive(path) == text:
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w', encoding='utf-8') as f:
+                    f.write(text)
+                Path(f.name).replace(path)
+                count += 1
+    return count

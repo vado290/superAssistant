@@ -22,7 +22,7 @@ EVOLUTION_TZ = ZoneInfo("Asia/Shanghai")
 IDLE_DAYS = 7   # a task waiting this long for the user ends on its own
 
 log = logging.getLogger(__name__)
-CONTROL_RUNS = ("pm_turn", "supervisor", "validation", "publish", "bootstrap", "triage", "job")
+CONTROL_RUNS = ("pm_turn", "supervisor", "validation", "publish", "bootstrap", "triage", "job", "role_turn")
 
 
 def _page_context(cursor: str | None, project_id: str, kind: str, filters: dict) -> dict:
@@ -250,10 +250,47 @@ class Kernel:
     async def act(self, project_id: str, item_id: str, action: str, values: dict[str, Any] | None = None,
                   *, user_id: str | None = None, external_event_id: str | None = None) -> dict[str, Any]:
         """Apply a card action. Raises cards.StaleItem for replaced/handled items (UI: 'card updated')."""
-        if action == "submit" and (values or {}).get("answers"):
-            values = {**values, "answers": await self._store_credentials(project_id, item_id, values["answers"])}
         async with self.db.tx() as c:
             await lock_project(c, project_id)
+            missing = []
+            unvisited = []
+            if action in ("answer_page", "submit") and (action == "answer_page" or (values or {}).get("answers")):
+                if external_event_id and await one(c, "SELECT 1 FROM core.messages WHERE channel='card' AND external_event_id=%s", (external_event_id,)):
+                    return {"action": "duplicate"}
+                card = await cards.open_card(c, project_id)
+                item = next((i for i in (card or {}).get("items", []) if i["item_id"] == item_id), None)
+                if item is None or item["kind"] != "questions":
+                    raise cards.StaleItem()
+                questions = item["content"]["questions"]
+                submitted = (values or {}).get("answers", {})
+                page = {q["id"]: submitted[q["id"]] for q in questions
+                        if q["id"] in submitted}
+                if action == "answer_page":
+                    target = str(item["target"]["id"])
+                    saved = (card.get("drafts") or {}).get(target, {})
+                    drafts = {q["id"]: saved[q["id"]] for q in questions if q["id"] in saved}
+                    supplied = {**drafts, **page}
+                    missing = [q["text"] for q in questions if q.get("required", True) and not str(supplied.get(q["id"], "")).strip()]
+                    if values.get("paged"):
+                        # Draft text survives a card revision; confirmation belongs to this item only.
+                        visited = set(page)
+                        if drafts:
+                            previous = await all_rows(c, """SELECT DISTINCT jsonb_object_keys(
+                                body->'card_action'->'values'->'answers') AS id FROM core.messages
+                                WHERE project_id=%s AND channel='card' AND direction='inbound'
+                                AND body->'card_action'->>'action'='answer_page'
+                                AND body->'card_action'->>'item_id'=%s""", (project_id, item_id))
+                            visited.update(row["id"] for row in previous)
+                        unvisited = [q["id"] for q in questions if q["id"] not in visited]
+                    if missing and not values.get("paged"):
+                        return {"missing": missing}
+                clean = await self.store_secret_answers(project_id, item_id, page, questions=questions)
+                if action == "answer_page":
+                    if missing or unvisited:
+                        await cards.save_draft(c, project_id, target, clean)
+                    else:
+                        action, clean = "submit", {**drafts, **clean}
+                values = {"answers": clean}
             record = await one(
                 c, """INSERT INTO core.messages(project_id, channel, user_id, direction, role, body,
                                                 external_event_id)
@@ -264,6 +301,8 @@ class Kernel:
                                                               "values": values or {}}}), external_event_id))
             if record is None:
                 return {"action": "duplicate"}
+            if missing or unvisited:
+                return {"missing": missing, "unvisited": unvisited}
             result = await machine.on_action(c, project_id, item_id, action, values or {},
                                              source_message_id=record["message_id"], settings=self.settings)
             return {"action": action, "task_id": str(result["task_id"]) if result.get("task_id") else None,
@@ -272,13 +311,15 @@ class Kernel:
 
     SECRET_NOTES = ("(saved as project credential ", "(model setup: ")
 
-    async def store_secret_answers(self, project_id: str, item_id: str, answers: dict[str, Any]) -> dict[str, Any]:
+    async def store_secret_answers(self, project_id: str, item_id: str, answers: dict[str, Any], *,
+                                   questions=None) -> dict[str, Any]:
         """Take secret answers out before anything is recorded (submits and saved drafts of multi-page cards alike):
         `credential` answers go to the project's credential file (ROUND5 D8), `model_setup` answers to the vendor key
         store (assistant-model-routing). What remains is a note; a note is never stored again as a value."""
-        card = await self.card(project_id)
-        item = next((i for i in (card or {}).get("items", []) if i["item_id"] == item_id), None)
-        questions = ((item or {}).get("content") or {}).get("questions") or []
+        if questions is None:
+            card = await self.card(project_id)
+            item = next((i for i in (card or {}).get("items", []) if i["item_id"] == item_id), None)
+            questions = ((item or {}).get("content") or {}).get("questions") or []
         machine._check_secret_markers(questions)  # Also validate previously issued cards before either store is touched.
         marked = {q["id"]: q["credential"] for q in questions
                   if isinstance(q.get("credential"), dict) and q["credential"].get("key")}
@@ -292,10 +333,19 @@ class Kernel:
             vault = ProjectRuntimeManager(self.settings.data_root).ensure(project_id).vault_root
             for question_id, spec in marked.items():
                 value = str(answers.get(question_id) or "").strip()
-                if value and not value.startswith(self.SECRET_NOTES):
-                    credentials.put(vault, str(spec["key"]), value, service=str(spec.get("service") or ""),
-                                    purpose=str(spec.get("purpose") or ""), source="user_card")
-                    stored[question_id] = f"(saved as project credential {spec['key']}; read it with get_credential)"
+                key = spec["key"]
+                note = f"(saved as project credential {key}; read it with get_credential)"
+                if value in ("@saved", note):
+                    from assistant_kernel.core.i18n import t
+                    entries = await asyncio.to_thread(credentials.listing, vault)
+                    if not any(entry["key"] == key for entry in entries):
+                        raise ValueError(t("gw.credential_missing", key=key))
+                    stored[question_id] = note
+                elif value:
+                    await asyncio.to_thread(credentials.put, vault, str(key), value,
+                                            service=str(spec.get("service") or ""),
+                                            purpose=str(spec.get("purpose") or ""), source="user_card")
+                    stored[question_id] = note
         for question_id, spec in setups.items():
             value = str(answers.get(question_id) or "").strip()
             if value and not value.startswith(self.SECRET_NOTES):
@@ -616,6 +666,38 @@ class Kernel:
         async with self.db.tx() as c:
             return await all_rows(c, query, params)
 
+    async def delivery_roles(self, project_id):
+        async with self.db.tx() as c:
+            return await all_rows(c, '''SELECT r.role_id,r.config_sha256,b.generation FROM core.pilot_roles r
+                JOIN core.pilot_threads b USING(project_id) WHERE r.project_id=%s AND b.dispatch_mode='team' AND b.role_delivery AND r.active
+                AND NOT b.paused ORDER BY r.role_id''', (project_id,))
+
+    async def staff_directory(self, project_id):
+        async with self.db.tx() as c:
+            return await all_rows(c, '''SELECT r.role_id,r.revision,r.config_sha256,b.generation,b.shared_scope,
+                r.appointment->>'duties' AS duties,r.appointment->'skills' AS installed_skills,
+                r.appointment->'verified_skills' AS verified_skills,r.appointment->'pending_skills' AS pending_skills,
+                (SELECT count(*) FROM core.runs q WHERE q.project_id=r.project_id
+                 AND q.status IN ('queued','running','reconciling') AND COALESCE(q.input->>'role_id',
+                 q.input->'stage_assignment'->>'role_id',q.input->'role_assignment'->>'role_id',q.input->>'staffed_role',
+                 substring(q.input->'spec'->>'entry' from 8))=r.role_id) AS open_assignments
+                FROM core.pilot_roles r JOIN core.pilot_threads b USING(project_id)
+                WHERE r.project_id=%s AND r.active AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused ORDER BY r.role_id''', (project_id,))
+
+    async def consultable_work(self, project_id):
+        async with self.db.tx() as c:
+            return await all_rows(c, '''SELECT w.role_id,w.work_id,w.accepted_run FROM core.pilot_role_work w
+                JOIN core.pilot_threads b USING(project_id) JOIN core.pilot_roles r USING(project_id,role_id)
+                JOIN core.runs a ON a.run_id=w.accepted_run WHERE w.project_id=%s AND NOT b.paused AND b.dispatch_mode='team' AND b.role_delivery AND r.active
+                AND a.result->'pilot_receipt'->>'generation'=b.generation::text
+                AND a.result->'pilot_receipt'->>'config_sha256'=r.config_sha256
+                ORDER BY a.ended_at DESC LIMIT 40''', (project_id,))
+
+    async def recent_run_states(self, project_id: str) -> list[dict[str, Any]]:
+        async with self.db.tx() as c:
+            return await all_rows(c, '''SELECT run_id, purpose, status FROM core.runs WHERE project_id=%s
+                ORDER BY created_at DESC, run_id DESC LIMIT 5''', (project_id,))
+
     async def task_ledger(self, task_id) -> dict[str, Any]:
         """The recorded facts of one task: its finished PM turns (input and output), the user messages each turn
         consumed, and the card actions. Read-only; rendered by executors/state.py."""
@@ -750,7 +832,7 @@ class Kernel:
 
     async def claim(self, worker_id: str, *, lease_seconds: int = 900,
                     run_types: tuple[str, ...] = CONTROL_RUNS,
-                    allow_agent_jobs: bool = True) -> dict[str, Any] | None:
+                    allow_agent_jobs: bool = True, pilot_worker: bool = False, team_project: str | None = None) -> dict[str, Any] | None:
         """Claim one runnable run. Every execution condition is in this one statement (principle P6)."""
         eligible = """r.status='queued' AND r.available_at <= now() AND r.run_type = ANY(%s)
                       AND (r.task_id IS NULL OR t.state = ANY(%s))
@@ -762,7 +844,65 @@ class Kernel:
                                       AND u.status IN ('applying','rolling_back','reconciling'))"""
         # Filter the subtype inside the claiming SQL, not after claiming a script or agent.
         eligible += " AND (%s OR r.run_type <> 'job' OR (r.input->'spec'->>'type') IS DISTINCT FROM 'agent')"
+        # Only the isolated runner may take model work for an enrolled project.
+        # Supervisor, delivery and script jobs continue through their existing queues.
+        thread_work = "({row}.run_type IN ('pm_turn','role_turn') OR ({row}.run_type='job' AND {row}.input->'spec'->>'type'='agent'))"
+        consumes_thread = thread_work.format(row='r')
+        binding = 'SELECT 1 FROM core.pilot_threads b WHERE b.project_id=r.project_id'
+        # A standalone PM uses its own executor and never owns the native thread holder.
+        # Its running row occupies the same project slot as employee work until settlement.
+        eligible += f""" AND NOT ({consumes_thread} AND EXISTS ({binding} AND b.dispatch_mode <> 'legacy')
+            AND EXISTS (SELECT 1 FROM core.runs x WHERE x.project_id=r.project_id
+                AND x.status IN ('running','reconciling') AND {thread_work.format(row='x')}))"""
+        # Unassigned daily operations use the PM executor's invocation-specific workspace,
+        # scoped tools and operation-report contract. The task row also covers old queued runs.
+        # Evolution is a read-only management review. Keep its existing PM executor,
+        # evidence scope and improvement_proposal contract for enrolled projects too.
+        standalone_pm = """(r.run_type='pm_turn' AND (t.kind='evolution' OR
+                            (t.kind='delivery' AND t.execution_mode='operation'))
+                            AND NOT (r.input ?| ARRAY['stage_assignment','role_assignment']))"""
+        if pilot_worker:
+            eligible += f" AND NOT {standalone_pm} AND NOT (r.input ? 'legacy_role_sha')"
+            eligible += f""" AND {consumes_thread} AND EXISTS ({binding} AND b.dispatch_mode <> 'legacy'
+                AND (b.dispatch_mode='team' OR r.run_type <> 'pm_turn' OR r.input ?| ARRAY['stage_assignment','role_assignment'])
+                AND NOT b.paused AND b.holder IS NULL)"""
+            eligible += """ AND NOT EXISTS (SELECT 1 FROM core.pilot_roles retired
+                WHERE retired.project_id=r.project_id AND NOT retired.active AND retired.role_id=COALESCE(
+                    r.input->'stage_assignment'->>'role_id', r.input->'role_assignment'->>'role_id',
+                    r.input->>'role_id', r.input->>'staffed_role', substring(r.input->'spec'->>'entry' from 8)))"""
+            eligible += """ AND (r.purpose <> 'first_assignment' OR COALESCE(r.input->'required_skills','[]'::jsonb)='[]'::jsonb
+                OR EXISTS (SELECT 1 FROM core.pilot_roles v WHERE v.project_id=r.project_id AND v.active
+                    AND v.role_id=r.input->>'role_id' AND v.appointment->>'verified_appointment'=r.input->>'decision_id'
+                    AND v.appointment->'verified_skills'=r.input->'required_skills'
+                    AND v.appointment->>'config_sha256'=v.config_sha256))"""
+            # A revoked native build workspace cannot be claimed on its old authority.
+            eligible += """ AND NOT (r.run_type='pm_turn' AND r.input->>'stage'='build'
+                AND NOT (r.input ? 'stage_assignment' OR r.input ? 'role_assignment') AND EXISTS (
+                    SELECT 1 FROM core.pilot_writers w WHERE w.project_id=r.project_id AND w.revoked
+                    AND NOT EXISTS (SELECT 1 FROM core.project_grants g WHERE g.project_id=w.project_id
+                        AND g.grant_kind='file' AND g.status='active' AND g.policy_json->>'access'='write'
+                        AND g.policy_json->>'path'=w.root)))"""
+        else:
+            eligible += f""" AND r.run_type <> 'role_turn' AND NOT ({consumes_thread} AND EXISTS ({binding}
+                AND ((b.dispatch_mode <> 'legacy' AND NOT (b.dispatch_mode='draining' AND r.input ? 'legacy_role_sha'))
+                    OR (r.run_type='job' AND (b.paused OR NOT (r.input ? 'legacy_role_sha')))
+                    OR r.input ?| ARRAY['stage_assignment','role_assignment'])
+                AND NOT ({standalone_pm} AND b.dispatch_mode='team' AND NOT b.paused AND b.holder IS NULL)))"""
+            eligible += """ AND (NOT (r.input ? 'legacy_role_sha') OR EXISTS (
+                SELECT 1 FROM core.pilot_roles a JOIN core.pilot_threads b USING(project_id)
+                WHERE a.project_id=r.project_id AND a.active AND NOT b.paused
+                AND b.dispatch_mode IN ('legacy','draining') AND a.config_sha256=r.input->>'legacy_role_sha'
+                AND a.role_id=COALESCE(r.input->>'staffed_role', substring(r.input->'spec'->>'entry' from 8))
+                AND (NOT (r.input ? 'staffed_role') OR EXISTS (SELECT 1 FROM core.role_job_transfers x
+                    WHERE x.project_id=r.project_id AND x.job_id=r.input->>'job_id'
+                    AND x.successor=a.role_id AND x.approved_spec=r.input->'spec'))))"""
         conditions = (list(run_types), list(rules.ACTIVE_STATES), allow_agent_jobs)
+        if team_project is not None:
+            eligible += """ AND r.project_id=%s AND (r.run_type='role_turn' OR r.input ? 'stage_assignment'
+                OR r.input ? 'role_assignment' OR (r.run_type='job' AND EXISTS (
+                    SELECT 1 FROM core.pilot_roles employee WHERE employee.project_id=r.project_id AND employee.active
+                    AND employee.role_id=COALESCE(r.input->>'staffed_role',substring(r.input->'spec'->>'entry' from 8)))))"""
+            conditions += (team_project,)
         try:
             async with self.db.tx() as c:
                 # Same project lock as skill adoption. Recheck all predicates in the UPDATE after acquiring it:
@@ -783,14 +923,60 @@ class Kernel:
                         FOR UPDATE OF r SKIP LOCKED LIMIT 1)
                     RETURNING *""",
                     (worker_id, uuid.uuid4(), lease_seconds, *conditions, project['project_id']))
+                if run and pilot_worker:
+                    run['pilot_binding'] = await one(c, '''UPDATE core.pilot_threads SET holder=%s, holder_token=%s
+                        WHERE project_id=%s AND holder IS NULL AND NOT paused RETURNING generation, native_id,
+                        shared_scope, public_background''', (run['run_id'], run['claim_token'], run['project_id']))
+                    if not run['pilot_binding']:
+                        raise LeaseLost(str(run['run_id']))
+                    if (run['run_type'] == 'pm_turn' and run['input']['stage'] == 'build'
+                            and (run['input'].get('role_assignment') or run['input'].get('stage_assignment'))):
+                        # Delegated text builds bypass the PM model adapter. Pin the same
+                        # publication grants before the worker can receive this assignment.
+                        from assistant_kernel.core.executors.common import workspace_snapshot
+                        await asyncio.to_thread(workspace_snapshot, self.settings, run['project_id'],
+                                                str(run['task_id']), f"{run['run_id']}-a{run['attempt']}",
+                                                candidates=True)
+                    if run['run_type'] == 'pm_turn' and run['input']['stage'] == 'review':
+                        task = await machine.load_task(c, run['task_id'])
+                        basis = rules.pilot_review_basis(task)
+                        run['input'] = {**run['input'], 'pilot_review_basis': basis}
+                        await c.execute('UPDATE core.runs SET input=%s WHERE run_id=%s',
+                                        (Jsonb(run['input']), run['run_id']))
                 if run and run["run_type"] == "pm_turn":
-                    # Pin the user input this turn will read; later input waits for the next turn.
-                    await c.execute("""UPDATE core.messages SET consumed_by_run_id=%s WHERE task_id=%s
-                                       AND direction='inbound' AND consumed_by_run_id IS NULL""",
-                                    (run["run_id"], run["task_id"]))
+                    # A formal stage worker reads a claim-time snapshot. Messages written after
+                    # this query remain pending and force PM review before the result can advance.
+                    if run['input'].get('stage_assignment'):
+                        messages = await all_rows(c, """SELECT message_id FROM core.messages
+                            WHERE task_id=%s AND direction='inbound' AND consumed_by_run_id IS NULL
+                            ORDER BY created_at, message_id""", (run["task_id"],))
+                        known_inputs = [str(message['message_id']) for message in messages]
+                        run['input'] = {**run['input'], 'known_inputs': known_inputs}
+                        await c.execute('UPDATE core.runs SET input=%s WHERE run_id=%s',
+                                        (Jsonb(run['input']), run['run_id']))
+                        if known_inputs:
+                            await c.execute("""UPDATE core.messages SET consumed_by_run_id=%s
+                                               WHERE task_id=%s AND direction='inbound' AND consumed_by_run_id IS NULL
+                                               AND message_id = ANY(%s::uuid[])""",
+                                            (run["run_id"], run["task_id"], known_inputs))
+                    elif not run['input'].get('role_assignment'):
+                        await c.execute("""UPDATE core.messages SET consumed_by_run_id=%s WHERE task_id=%s
+                                           AND direction='inbound' AND consumed_by_run_id IS NULL""",
+                                        (run["run_id"], run["task_id"]))
                 return run
         except UniqueViolation:
             return None  # a concurrent claim took the same mutex/task; try again on the next poll
+
+    async def stage_inputs(self, run: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return only the correction messages captured by a formal stage card."""
+        message_ids = run['input'].get('known_inputs') or []
+        if not message_ids:
+            return []
+        async with self.db.tx() as c:
+            return list(await (await c.execute(
+                """SELECT message_id, body, created_at FROM core.messages
+                   WHERE task_id=%s AND direction='inbound' AND message_id = ANY(%s::uuid[])
+                   ORDER BY created_at, message_id""", (run['task_id'], message_ids))).fetchall())
 
     async def turn_inputs(self, run: dict[str, Any]) -> list[dict[str, Any]]:
         async with self.db.tx() as c:
@@ -802,6 +988,39 @@ class Kernel:
         async with self.db.tx() as c:
             await lock_project(c, run["project_id"])
             held = await self._held(c, run)
+            pilot = await one(c, '''SELECT * FROM core.pilot_threads WHERE project_id=%s AND holder=%s
+                                  FOR UPDATE''', (held['project_id'], held['run_id']))
+            if pilot:
+                info = result.get('pilot_receipt') or {}
+                reused_retired = pilot['generation'] > 1 and not pilot['native_id'] and await one(c,
+                    """SELECT 1 FROM core.personnel_decisions WHERE project_id=%s AND approved
+                    AND proposal ? 'next_generation' AND proposal->>'old_native_id'=%s LIMIT 1""",
+                    (held['project_id'],info.get('native_id')))
+                if (reused_retired or held['cancel_requested'] or pilot['paused'] or pilot['holder_token'] != held['claim_token']
+                    or info.get('generation') != pilot['generation'] or not info.get('native_id')
+                    or (pilot['native_id'] and info['native_id'] != pilot['native_id'])):
+                    await self._fail(c, held, {'type': 'pilot_receipt_rejected'}, retryable=False)
+                    return
+                role_id, work_id = self.pilot_assignment(held)
+                registered = await one(c, '''SELECT config_sha256 FROM core.pilot_roles
+                    WHERE project_id=%s AND role_id=%s AND active FOR SHARE''', (held['project_id'], role_id))
+                stage_slot = held['input'].get('stage_assignment')
+                expected_sha = (held['input'].get('trial_sha') if held['purpose']=='skill_trial'
+                                else (registered or {}).get('config_sha256'))
+                if (not registered or expected_sha != info.get('config_sha256') or
+                        stage_slot and (stage_slot['config_sha256'] != info.get('config_sha256') or
+                                        stage_slot['generation'] != pilot['generation'])):
+                    await self._fail(c, held, {'type': 'pilot_role_changed'}, retryable=False)
+                    return
+                if held['run_type'] == 'pm_turn' and role_id == 'review' and not held['input'].get('role_assignment') and not stage_slot:
+                    task = await machine.load_task(c, held['task_id'])
+                    work = info.get('work')
+                    if (not isinstance(work, dict) or work.get('outcome') != 'completed'
+                        or result.get('outcome') != 'completed' or work.get('summary') != result.get('summary')
+                        or not rules.pilot_review_valid(held['input'].get('pilot_review_basis'),
+                            rules.pilot_review_basis(task), work.get('review'))):
+                        await self._fail(c, held, {'type': 'pilot_review_rejected'}, retryable=False)
+                        return
             held = await one(c, """UPDATE core.runs SET status='succeeded', result=%s, ended_at=now(),
                                    lease_until=NULL WHERE run_id=%s RETURNING *""", (Jsonb(result), run["run_id"]))
             if held["cancel_requested"]:
@@ -809,7 +1028,31 @@ class Kernel:
                 return
             try:
                 async with c.transaction():
-                    await machine.on_result(c, held, result, settings=self.settings)
+                    accepted = await machine.on_result(c, held, result, settings=self.settings)
+                    if accepted is not False and result.get('role_memory_proposal') and not result.get('invalid_output'):
+                        from assistant_kernel.core import role_memory
+                        owner = None
+                        if pilot and held['purpose'] != 'skill_trial':
+                            owner = role_id
+                        elif held['run_type'] in ('pm_turn', 'supervisor'):
+                            owner = 'pm' if held['run_type'] == 'pm_turn' else 'supervisor'
+                        elif held['run_type'] == 'job' and held['input']['spec'].get('type') == 'agent':
+                            owner = held['input'].get('staffed_role') or held['input']['spec']['entry'].removeprefix('agents/')
+                        if owner:
+                            await role_memory.nominate(c, held, owner, result['role_memory_proposal'])
+                    if pilot:
+                        if accepted is not False and result.get('outcome') in ('completed', 'needs_pm'):
+                            await c.execute('''INSERT INTO core.pilot_role_work(project_id,role_id,work_id,accepted_run,receipt)
+                                VALUES (%s,%s,%s,%s,%s) ON CONFLICT (project_id,role_id,work_id) DO UPDATE SET
+                                accepted_run=excluded.accepted_run, receipt=excluded.receipt''',
+                                (held['project_id'], role_id, work_id, held['run_id'], Jsonb(info['work'])))
+                        await c.execute('''UPDATE core.pilot_threads SET native_id=%s,holder=NULL,holder_token=NULL
+                            WHERE project_id=%s''', (None if result.get('role_memory_sha') else info['native_id'], held['project_id']))
+            except machine.InvalidStageReceipt as exc:
+                if pilot and stage_slot:
+                    await self._return_stage_receipt(c, held, exc, pilot, None if result.get('role_memory_sha') else info['native_id'])
+                else:
+                    await self._fail(c, held, {'type': 'invalid_result', 'message': str(exc)}, retryable=False)
             except machine.InvalidResult as exc:
                 await self._fail(c, held, {"type": "invalid_result", "message": str(exc)}, retryable=True)
             except Exception as exc:   # a Kernel bug: running the model again cannot fix it, so tell the user now
@@ -817,15 +1060,85 @@ class Kernel:
                 await self._fail(c, held, {"type": "kernel_error", "message": f"{type(exc).__name__}: {exc}"[:2000]},
                                  retryable=False)
 
-    async def fail(self, run: dict[str, Any], error: dict[str, Any], *, retryable: bool = True) -> None:
+    @staticmethod
+    def pilot_assignment(run: dict) -> tuple[str, str]:
+        if run['run_type'] == 'pm_turn':
+            if run['input'].get('stage_assignment'):
+                return run['input']['stage_assignment']['role_id'], str(run['task_id'])
+            if run['input'].get('role_assignment'):
+                return run['input']['role_assignment']['role_id'], str(run['task_id'])
+            stage = run['input']['stage']
+            return (stage if stage in ('build', 'review') else 'pm'), str(run['task_id'])
+        if run['run_type'] == 'role_turn':
+            return run['input']['role_id'], run['input']['work_id']
+        job = run['input']['spec']
+        return run['input'].get('staffed_role') or job['entry'].removeprefix('agents/'), 'job:' + job['id']
+
+    async def _return_stage_receipt(self, c, run, error, pilot, native_id):
+        # The read-only turn finished and complete() verified its holder, token, role and generation.
+        inp = run['input']
+        detail = {'type': 'invalid_stage_receipt', 'role': error.role, 'message': str(error)}
+        failed = await one(c, "UPDATE core.runs SET status='failed', error=%s WHERE run_id=%s RETURNING *",
+                           (Jsonb(detail), run['run_id']))
+        await c.execute('UPDATE core.messages SET consumed_by_run_id=NULL WHERE consumed_by_run_id=%s', (run['run_id'],))
+        await c.execute('''UPDATE core.pilot_threads SET native_id=%s, holder=NULL, holder_token=NULL
+            WHERE project_id=%s AND holder=%s AND holder_token=%s''', (native_id, run['project_id'], run['run_id'], run['claim_token']))
+        await event(c, run['project_id'], 'stage_receipt_returned', task_id=run['task_id'], run_id=run['run_id'], **detail)
+        repairs = inp.get('receipt_repairs', 0) + 1
+        if pilot['dispatch_mode'] != 'team' or repairs >= run['max_attempts']:
+            await machine.on_exhausted(c, failed)
+            return
+        task = await machine.load_task(c, run['task_id'])
+        await machine.enqueue(c, run['project_id'], 'pm_turn', run['purpose'], {
+            **inp, 'receipt_repairs': repairs, 'stage_receipt_error': detail,
+        }, task=task)
+
+    async def fail(self, run: dict[str, Any], error: dict[str, Any], *, retryable: bool = True, readonly_exit=None) -> None:
         async with self.db.tx() as c:
             await lock_project(c, run["project_id"])
-            await self._fail(c, await self._held(c, run), error, retryable=retryable)
+            held = await self._held(c, run)
+            if readonly_exit and not held['cancel_requested'] and (
+                (held['run_type'] == 'role_turn' and held['purpose'] in ('consult', 'new_question')) or
+                (held['run_type'] == 'job' and held['input']['spec'].get('type') == 'agent')
+            ):
+                role, _ = self.pilot_assignment(held)
+                released = await one(c, '''UPDATE core.pilot_threads b SET holder=NULL,holder_token=NULL
+                    FROM core.pilot_roles r WHERE b.project_id=%s AND b.holder=%s AND b.holder_token=%s
+                    AND NOT b.paused AND b.native_id=%s AND b.generation=%s AND r.project_id=b.project_id
+                    AND r.role_id=%s AND r.active AND r.config_sha256=%s RETURNING b.generation''',
+                    (held['project_id'], held['run_id'], held['claim_token'], readonly_exit['native_id'],
+                     readonly_exit['generation'], role, readonly_exit['config_sha256']))
+                if released:
+                    error = {**error, 'readonly_exit': readonly_exit}
+                    retryable = False
+            await self._fail(c, held, error, retryable=retryable)
+
+    async def pin_git_release(self, run, intent: dict) -> None:
+        """Commit the checked publication inputs before the executor moves the branch."""
+        async with self.db.tx() as c:
+            await lock_project(c, run['project_id'])
+            held = await self._held(c, run, require_live=True)
+            task = await machine.load_task(c, held['task_id'])
+            if (held['run_type'] != 'publish' or held['cancel_requested'] or not machine.is_cursor(task, held)
+                    or not rules.approval_valid(task, 'release') or held['input']['bundle_sha'] != intent['bundle_sha']
+                    or task['approvals']['release'] != intent['approval']
+                    or str(held['run_id']) != intent['run_id'] or str(task['task_id']) != intent['task_id']
+                    or task['project_id'] != intent['project_id']):
+                raise ValueError('release intent no longer matches the authorized publication')
+            from assistant_kernel.core import operations
+            if operations.active(task):
+                operations.check_targets(task, intent['files'])
+            previous = held['input'].get('git_intent')
+            if previous is not None and previous != intent:
+                raise ValueError('a different intent is already bound to this publication')
+            await c.execute('UPDATE core.runs SET input=%s WHERE run_id=%s',
+                            (Jsonb({**held['input'], 'git_intent': intent}), held['run_id']))
 
     async def heartbeat(self, run: dict[str, Any], lease_seconds: int = 900) -> bool:
         async with self.db.tx() as c:
-            row = await one(c, """UPDATE core.runs SET lease_until=now() + make_interval(secs => %s)
+            row = await one(c, """UPDATE core.runs SET lease_until=clock_timestamp() + make_interval(secs => %s)
                                   WHERE run_id=%s AND claim_token=%s AND status='running' AND NOT cancel_requested
+                                    AND lease_until > clock_timestamp()
                                   RETURNING run_id""", (lease_seconds, run["run_id"], run["claim_token"]))
             return row is not None
 
@@ -863,14 +1176,26 @@ class Kernel:
                 log.exception("recovering expired run %s failed", row["run_id"])
         return recovered
 
-    async def _held(self, c, run) -> dict[str, Any]:
+    async def _held(self, c, run, *, require_live: bool = False) -> dict[str, Any]:
         held = await one(c, "SELECT * FROM core.runs WHERE run_id=%s AND claim_token=%s AND status='running' FOR UPDATE",
                          (run["run_id"], run["claim_token"]))
         if held is None:
             raise LeaseLost(str(run["run_id"]))
+        # Legacy results may settle until reclaimed. New effects and pilot runs need a live lease.
+        # Check wall time after the row lock; now() would use the transaction start time.
+        allowed = await one(c, """SELECT %s::timestamptz > clock_timestamp() OR
+            (NOT %s AND NOT EXISTS (SELECT 1 FROM core.pilot_threads WHERE project_id=%s)) AS ok""",
+                            (held['lease_until'], require_live, held['project_id']))
+        if not allowed['ok']:
+            raise LeaseLost(str(run["run_id"]))
         return held
 
     async def _fail(self, c, run, error: dict[str, Any], *, retryable: bool) -> None:
+        # Exclusive ownership persists past lease expiry until an operator verifies process exit.
+        pilot = await one(c, '''UPDATE core.pilot_threads SET paused=true WHERE project_id=%s AND holder=%s
+            AND holder_token=%s RETURNING generation''', (run['project_id'], run['run_id'], run['claim_token']))
+        if pilot:
+            retryable = False
         if retryable and not run["cancel_requested"] and run["attempt"] < run["max_attempts"]:
             await c.execute("""UPDATE core.runs SET status='queued', error=%s, worker_id=NULL, claim_token=NULL,
                                lease_until=NULL, available_at=now() + make_interval(secs => %s) WHERE run_id=%s""",
@@ -882,5 +1207,6 @@ class Kernel:
         if run["run_type"] == "pm_turn":   # its input never reached a finished turn: the next PM turn reads it
             await c.execute("UPDATE core.messages SET consumed_by_run_id=NULL WHERE consumed_by_run_id=%s",
                             (run["run_id"],))
-        if status == "failed":
+        if status == 'failed' or (status == 'cancelled' and run['task_id'] and await one(c,
+                'SELECT 1 FROM core.pilot_writers WHERE run_id=%s AND revoked', (run['run_id'],))):
             await machine.on_exhausted(c, failed)

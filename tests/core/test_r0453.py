@@ -15,7 +15,7 @@ SRC = Path(__file__).parents[2] / "src" / "assistant_kernel"
 TEMPLATE = SRC / "core" / "project_template" / "agents"
 # Who reads each core prompt: triage runs with the PM config (executors/triage.py), consult with the Supervisor's;
 # routing is read by both, so it is checked against the narrower Supervisor set.
-PROMPT_ROLES = {"pm-": "pm", "git-delivery": "pm", "runtime-manifest": "pm",
+PROMPT_ROLES = {"employee-handbook": "supervisor", "pm-": "pm", "git-delivery": "pm", "runtime-manifest": "pm",
                 "supervisor-": "supervisor", "triage": "pm", "routing": "supervisor", "chief-of-staff": "supervisor"}
 
 
@@ -27,7 +27,8 @@ def usable() -> dict[str, set[str]]:
     """What each role's model turn gets with the template config (PM: its widest stage, build)."""
     # Shared artifact rules (assistant-task-continuity) tell the writer, the PM, to edit documents with the document
     # tools; Supervisor only reads documents, which its prompt already contains, so naming them is not a gap there.
-    return {"pm": set(effective_tools(MVP_TOOLS, template_tools("pm"))),
+    return {**{r: set() for r in ("requirements", "design", "build", "review", "release")},
+            "pm": set(effective_tools(MVP_TOOLS, template_tools("pm"))),
             "supervisor": set(effective_tools(READ_ONLY_TOOLS, template_tools("supervisor"))) | DOCUMENT_TOOLS}
 
 

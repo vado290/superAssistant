@@ -11,7 +11,10 @@ def _stat(pid):
 
 def members(invocation):
     expected=('KERNEL_MCP_INVOCATION_ID='+invocation).encode();found=[]
-    for path in Path('/proc').iterdir():
+    proc = Path('/proc')
+    if not proc.is_dir():
+        return found
+    for path in proc.iterdir():
         if not path.name.isdecimal() or int(path.name)==os.getpid():continue
         try:
             if expected not in (path/'environ').read_bytes().split(b'\0'):continue
@@ -24,7 +27,8 @@ def members(invocation):
 async def cleanup_mcp_processes(invocation):
     """Never kill by name/command or touch a PID whose start ticks changed."""
     terminated=[]
-    for sig in (signal.SIGTERM,signal.SIGKILL):
+    signals = (signal.SIGTERM, getattr(signal, 'SIGKILL', signal.SIGTERM))
+    for sig in signals:
         remaining=members(invocation)
         if not remaining:break
         for item in remaining:
