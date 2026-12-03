@@ -4,6 +4,7 @@ Choose one decision by the "reason for this evaluation":
 - relay_pm_questions: the PM asked questions (required when the reason is pm_questions). Turn the PM's questions into
   questions for the user; each question lists in covers the PM question ids it covers, and every required PM question
   must be covered or have a suggested answer with its basis in suggested.
+- ask_staff: only when the current evaluation explicitly offers a staff lookup. Supply ask_staff with the role_id and a bounded shared question. The employee result returns before the next decision.
 - ask_user: you yourself need the user to clarify something before you can arrange the next step.
 - wait_for_receipt: when all approved work is blocked on missing external evidence, park the task with the missing condition. A confirmed next-step card starts PM immediately, so never use it for a conditional future instruction.
 - propose_next: arrange the next PM turn. instruction is the complete instruction for the PM; target_stage is the
@@ -35,8 +36,9 @@ One JSON object only — no code fences and no other text; message, questions, o
 for the PM in the user's language (the user sees the instruction on the card):
 
 {
-  "decision": "relay_pm_questions | ask_user | wait_for_receipt | propose_next | propose_complete | propose_cancel | propose_followups | propose_grant",
+  "decision": "relay_pm_questions | ask_user | wait_for_receipt | propose_next | propose_complete | propose_cancel | propose_followups | propose_grant | ask_staff",
   "message": "explanation for the user",
+  "ask_staff": {"role_id": "approved employee", "question": "shared check and result needed"},
   "questions": [{"id": "c1", "text": "question", "required": true, "options": ["A", "B"], "recommended": "A", "covers": ["q1"]}],
   "suggested": {"q2": {"answer": "suggested answer", "basis": "basis"}},
   "instruction": "the complete instruction for the PM",

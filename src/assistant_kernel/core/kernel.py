@@ -306,6 +306,7 @@ class Kernel:
             result = await machine.on_action(c, project_id, item_id, action, values or {},
                                              source_message_id=record["message_id"], settings=self.settings)
             return {"action": action, "task_id": str(result["task_id"]) if result.get("task_id") else None,
+                    **({"external_receipt": True} if result.get("external_receipt") else {}),
                     **({"access_status": result["access_status"]} if "access_status" in result else {}),
                     **({"handoff": result["handoff"]} if "handoff" in result else {})}
 
@@ -374,7 +375,8 @@ class Kernel:
             if action and action['kind'] == 'handoff_permission_lost':
                 return t('mx.handoff_permission_lost')
             if action:
-                return t("card.history_status", status=t("done." + action["payload"]["action"]))
+                status = t("done.external_receipt") if action["payload"].get("external_receipt") else t("done." + action["payload"]["action"])
+                return t("card.history_status", status=status)
             replacement = await one(c, """SELECT 1 FROM core.task_events WHERE project_id=%s
                 AND kind='card_item_shown' AND payload->>'replaces'=%s LIMIT 1""", (pid, item_id))
             return t("card.history_replaced" if replacement else "card.history_closed")
@@ -673,8 +675,10 @@ class Kernel:
                 AND NOT b.paused ORDER BY r.role_id''', (project_id,))
 
     async def staff_directory(self, project_id):
+        from assistant_kernel.core.role_versions import routing_briefs
         async with self.db.tx() as c:
-            return await all_rows(c, '''SELECT r.role_id,r.revision,r.config_sha256,b.generation,b.shared_scope,
+            rows = await all_rows(c, '''SELECT r.role_id,r.revision,r.config_sha256,b.generation,b.shared_scope,
+                r.approved_runtime->'selected_skill_paths' AS pinned_skills,
                 r.appointment->>'duties' AS duties,r.appointment->'skills' AS installed_skills,
                 r.appointment->'verified_skills' AS verified_skills,r.appointment->'pending_skills' AS pending_skills,
                 (SELECT count(*) FROM core.runs q WHERE q.project_id=r.project_id
@@ -683,6 +687,8 @@ class Kernel:
                  substring(q.input->'spec'->>'entry' from 8))=r.role_id) AS open_assignments
                 FROM core.pilot_roles r JOIN core.pilot_threads b USING(project_id)
                 WHERE r.project_id=%s AND r.active AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused ORDER BY r.role_id''', (project_id,))
+
+        return await asyncio.to_thread(routing_briefs, rows)
 
     async def consultable_work(self, project_id):
         async with self.db.tx() as c:

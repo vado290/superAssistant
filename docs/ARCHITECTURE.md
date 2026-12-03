@@ -46,6 +46,10 @@ A project-creation task (`bootstrap`) only drafts its charter; approval creates 
 `evolution` task reviews the project and proposes follow-up tasks. Weekly scheduling requires explicit
 `weekly_evolution: true`; existing explicit opt-ins remain valid.
 
+`supervising` can also use the existing read-only employee question for one fact check after a completed PM turn.
+That check holds the same task's sole cursor. Its result or unavailability returns to the original evaluation
+with the latest task context. The employee receives the scoped question. The Supervisor retains the decision.
+
 ## Chief of Staff
 A Chief of Staff is an independent project with `core.projects.kind=chief_of_staff`, not a third agent role.
 Creation is approved through the normal charter/bootstrap flow, including its Discord category, PM/Supervisor channels

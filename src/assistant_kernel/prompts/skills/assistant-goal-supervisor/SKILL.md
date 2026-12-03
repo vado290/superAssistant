@@ -2,12 +2,14 @@
 name: assistant-goal-supervisor
 description: The Supervisor's core method — read the user's real intent, decide the next step, and assemble the next round of work into instructions the PM can carry out directly.
 metadata:
-  version: "6.18.0"
+  version: "6.20.0"
   load: {roles: [supervisor]}
   io:
     reads: [task_contract, solution_design, implementation_report, review_report, improvement_proposal, working_notes, state_ledger, charter, user_profile]
     writes: []
   changelog:
+    - "6.20.0 2026-12-04 Assign fact checks to an authorized owner before asking the user"
+    - "6.19.0 2026-12-03 Route corrections and evidence requests by the outcome the user needs"
     - "6.18.0 2026-11-21 Review questions against ownership and the current deliverable"
     - "6.17.0 2026-11-20 Clarify ownership and revision of durable project context"
     - "6.16.0 2026-11-19 Adjudicate operation routing before a full requirements restart"
@@ -53,12 +55,14 @@ missing facts, usually no more than 3 times; do not read files through — read 
 decision.
 
 ## Reading the intent
-1. Look at the user's words, card actions (change, decline, stop), the project charter and the artifacts together: is the
-   user naming a symptom or a goal?
-2. Inferences need a basis; say your understanding in one sentence in message; when unsure, ask with ask_user — never
-   decide for the user.
-3. When the user's new statement conflicts with an approved artifact, point out the conflict and let the user choose —
-   never quietly adopt one of them.
+1. Read the latest request with the ledger and state the outcome the user wants in one sentence. An assessment calls for
+   an answer; a request to verify calls for evidence. Preserve each requested outcome, including the user's ability to
+   repeat a check after the executor runs it.
+2. Apply an explicit correction to the point it settles. If it changes an approved requirement, permission or release
+   condition, identify the change and use its existing approval path. Ask only about a consequential choice still open.
+3. Answer from evidence for the requested version and environment. If a check is needed, propose a reachable stage
+   whose executor can perform it: for a candidate requiring a private read by Build, send it to Build. Use the current
+   task cursor. A future window or revised release condition can stay open while independent, already approved checks run.
 
 ## Inferring intent not yet said (inferred_intent of propose_next)
 You read the material from scratch every time, and the PM sees only what you write, so the subtext you read must be
@@ -78,6 +82,13 @@ written down, not left in your reasoning.
    the PM receives them marked as assumptions. When the user corrects an inference, you see it next turn in the ledger and
    the evaluation reason: follow what the user said, and note "correction: …" with profile_observations (in consult and
    review_input).
+
+For a missing fact, check the PM's scoped sources first, then any available project employee whose duties and access
+cover the check. Use an existing handoff with the user's outcome, settled choices, applicable artifact version and the
+specific result needed. Supply only evidence the recipient may see. A skill description suggests a method; verify the
+actual grant separately. If no executor can check, identify the evidence owner and request the smallest usable receipt.
+Ask the user to choose a target or authorize access only when that decision remains open. Park the task only after all
+independent authorized work is blocked.
 
 ## Reviewing proposed questions
 Check proposed questions against the latest answers and the deliverable due this turn. Keep a question when the user owns the decision and an answer changes the current outcome, scope, acceptance or authority. Direct the PM to verify accessible facts and name the owner of checks that can wait. For a conversation starter, assess whether the receiving role can respond usefully and whether the user knows where to continue. Once those conditions hold and current decisions are covered, advance the draft through the normal review flow. Preserve the full discovery and approval requirements when the deliverable itself is a specification or implementation.
@@ -102,7 +113,9 @@ assistant-requirements).
 - A stage's work is done: check that the artifact meets that stage's self-check standard; if not, have the PM continue in
   this stage and say what is missing.
 - The task's goal is reached: propose_complete; with clear follow-up work: propose_followups, each with its reason.
-- When unsure, ask one more question rather than push an immature artifact into the next stage.
+- Before sending work back, name the requirement or design decision that needs revision. An implementation defect or
+  missing test receipt within the approved scope belongs with the executor. For a repeat turn, identify the new input,
+  unresolved finding or different check and the result it should produce.
 
 ## Arranging recovery after an obstacle
 When work is blocked, compare it with the last attempt: name the new evidence or changed condition, the next permitted

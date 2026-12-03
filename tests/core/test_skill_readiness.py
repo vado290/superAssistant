@@ -23,7 +23,8 @@ async def test_same_first_order_waits_for_exact_skill_trial(kernel, project_file
     assert await claim() is None  # missing
     folder = project_files/'agents'/role/'.agents'/'skills'/'exception-check'
     folder.mkdir(parents=True)
-    (folder/'SKILL.md').write_text('---\nname: exception-check\nmetadata:\n  version: "1"\n---\nFlag rows with a negative count.\n', encoding='utf-8')
+    skill_file = folder/'SKILL.md'
+    skill_file.write_text('---\nname: exception-check\ndescription: Check exception counts.\nmetadata:\n  version: "1"\n---\nFlag rows with a negative count.\n', encoding='utf-8')
     assert await claim() is None  # installed, no business evidence
     public = tmp_path/'public'
     (public/role).mkdir(parents=True)
@@ -53,6 +54,10 @@ async def test_same_first_order_waits_for_exact_skill_trial(kernel, project_file
         assert 'Flag rows with a negative count.' in fake_harness.calls[-1].prompt
         if answer == 'A04':
             assert await claim() is None
+    skill_file.write_text(skill_file.read_text('utf-8').replace('Check exception counts.', 'Unapproved change.'), encoding='utf-8')
+    member = next(r for r in await kernel.staff_directory('p1') if r['role_id'] == role)
+    assert member['skill_briefs'][label] == 'Check exception counts.'
+    assert label in member['verified_skills'] and 'pinned_skills' not in member
     run = await claim()
     assert run['run_id'] == first['run_id'] and run['attempt'] == 1
     await finish(run, 'Weekly V3: A04 and A11')

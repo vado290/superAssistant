@@ -476,11 +476,23 @@ async def create_task(c, project_id: str, *, goal: str, origin: str, kind: str =
 def is_cursor(task: dict[str, Any] | None, run: dict[str, Any]) -> bool:
     """True when `run` is the cursor the task is currently waiting on."""
     return bool(task and task["state"] in rules.CURSOR_RUN
-                and rules.CURSOR_RUN[task["state"]] == (run["run_type"], run["purpose"])
+                and rules.run_matches_state(task["state"], (run["run_type"], run["purpose"]))
                 and run["base"].get("state_revision") == task["state_revision"])
 
 
 # ---------------------------------------------------------------- run results
+
+async def _return_staff_check(c, run, evidence):
+    task = await load_task(c, run['task_id'])
+    if not is_cursor(task, run):
+        return False
+    original = await one(c, """SELECT input FROM core.runs WHERE project_id=%s AND task_id=%s AND run_id=%s
+        AND run_type='supervisor' AND purpose='evaluate'""",
+        (run['project_id'], run['task_id'], run['input']['source_run']))
+    await enqueue(c, run['project_id'], 'supervisor', 'evaluate',
+                  {**original['input'], 'consulted_role': evidence}, task=task)
+    return True
+
 
 async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=None) -> bool | None:
     if run['run_type'] == 'role_turn' and run['purpose'] == 'skill_trial':
@@ -502,11 +514,15 @@ async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=
         return True
     if run['run_type'] == 'role_turn' and run['purpose'] in ('consult','new_question'):
         inp = run['input']
-        await enqueue(c, run['project_id'], 'supervisor', 'consult', {
-            **inp['source'], 'consulted_role': {'role_id': inp['role_id'], 'work_id': inp['work_id'],
-            'accepted_run': inp.get('accepted_run') or str(run['run_id']), 'consultation_run': str(run['run_id']),
-            'outcome': result['outcome'], 'report': result.get('summary') or result.get('progress'),
-            'question': result.get('question')}})
+        evidence = {'role_id': inp['role_id'], 'work_id': inp['work_id'],
+                    'accepted_run': inp.get('accepted_run') or str(run['run_id']), 'consultation_run': str(run['run_id']),
+                    'outcome': result['outcome'], 'report': result.get('summary') or result.get('progress'),
+                    'question': result.get('question')}
+        if run.get('task_id'):
+            evidence['stage_basis'] = inp['stage_basis']
+            resumed = await _return_staff_check(c, run, evidence)
+            return resumed and result['outcome'] == 'completed'
+        await enqueue(c, run['project_id'], 'supervisor', 'consult', {**inp['source'], 'consulted_role': evidence})
         return run['purpose'] == 'new_question' and result['outcome'] == 'completed'
     if run["run_type"] == "supervisor" and run["purpose"] == "consult":
         return await _consult_result(c, run, result, settings=settings)
@@ -716,6 +732,10 @@ async def _supervisor_result(c, task, run, result, *, settings=None) -> None:
         except (ValueError, OSError) as exc:
             return await to_pm(c, task, {'instruction': f'岗位提案需修订：{exc}'})
         return await to_awaiting(c, task, item)
+    if result.get('decision') == 'ask_staff':
+        if run['input'].get('reason') != 'pm_completed' or run['input'].get('consulted_role'):
+            raise InvalidResult('A completed PM turn permits one staff check before deciding the next step')
+        return await _ask_staff(c, run, result.get('ask_staff') or {}, task=task)
     selected = result.get('execution_role')
     from assistant_kernel.core import gitdelivery
     if (isinstance(selected, str) and settings is not None and not gitdelivery.config(settings, task['project_id'])
@@ -1070,7 +1090,7 @@ async def _upgrade_item(c, task, old_item, proposal: dict[str, Any]) -> None:
     return new
 
 
-async def _ask_staff(c, run, selection):
+async def _ask_staff(c, run, selection, *, task=None):
     brief = selection.get('question')
     if not isinstance(brief, str) or not 0 < len(brief.strip()) <= 2400:
         raise InvalidResult('A specialist needs a bounded shared question')
@@ -1079,10 +1099,20 @@ async def _ask_staff(c, run, selection):
         AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused AND COALESCE(r.appointment->'pending_skills','[]'::jsonb)='[]'::jsonb''',
         (run['project_id'], str(selection.get('role_id'))))
     if not row:
+        if task is not None:
+            evidence = {'role_id': selection.get('role_id'), 'outcome': 'unavailable'}
+            await enqueue(c, run['project_id'], 'supervisor', 'evaluate',
+                          {**run['input'], 'consulted_role': evidence}, task=task)
+            return
         raise InvalidResult('Selected specialist is unavailable for this consultation')
     source = {k:run['input'][k] for k in ('message_id','context_task_id') if k in run['input']}
-    await enqueue(c, run['project_id'], 'role_turn', 'new_question', {**row, 'source':source,
-        'work_id':'question:'+str(run['run_id']), 'shared_question':brief.strip(), 'source_run':str(run['run_id'])})
+    check = {**row, 'source': source, 'work_id': 'question:'+str(run['run_id']),
+             'shared_question': brief.strip(), 'source_run': str(run['run_id'])}
+    if task is not None:
+        from assistant_kernel.core import stage_roles
+        check['stage_basis'] = {**stage_roles.basis(task), 'stage': task['stage'],
+                                'candidate_sha': (task['documents'].get('implementation_report') or {}).get('bundle_sha')}
+    await enqueue(c, run['project_id'], 'role_turn', 'new_question', check, task=task)
 
 
 async def _consult_result(c, run, result, *, settings=None) -> None:
@@ -1603,8 +1633,11 @@ async def on_exhausted(c, run: dict[str, Any]) -> None:
                      decision_id=run['input']['decision_id'], source_run=str(run['run_id']))
         return
     if run['run_type'] == 'role_turn' and run['purpose'] in ('consult','new_question'):
-        await enqueue(c, run['project_id'], 'supervisor', 'consult', {**run['input']['source'],
-                      'consulted_role': {'role_id': run['input']['role_id'], 'outcome': 'unavailable'}})
+        evidence = {'role_id': run['input']['role_id'], 'outcome': 'unavailable'}
+        if run.get('task_id'):
+            await _return_staff_check(c, run, evidence)
+            return
+        await enqueue(c, run['project_id'], 'supervisor', 'consult', {**run['input']['source'], 'consulted_role': evidence})
         return
     if run["run_type"] == "bootstrap":
         project_id = str((run.get("input") or {}).get("spec", {}).get("project_id") or "")
@@ -1654,17 +1687,22 @@ async def on_action(c, project_id: str, item_id: str, action: str, values: dict[
         if settings is None:
             raise PermissionError("project access settings are required")
         ProjectAccessService(settings).require_enabled()
+    receipt = action == "revise" and cards.waits_for_external_receipt(item)
+    if receipt and not str(values.get("text") or "").strip():
+        raise ValueError(t("gw.receipt_empty"))
     # Feedback for weekly evolution: what was shown, what the user did and what they wrote.
     await event(c, project_id, "card_action", interaction_id=card["interaction_id"],
                 task_id=item["target"]["id"] if item["target"]["kind"] == "task" else None,
                 item_id=item_id, action=action, item_kind=item["kind"], origin=item["origin"],
+                **({"external_receipt": True} if receipt else {}),
                 message=str(item["content"].get("message", ""))[:300], text=str(values.get("text", ""))[:4000],
                 answers=values.get("answers"),
                 # questions with their answers, in the question's own words (state ledger, system map O1)
                 qa=[{"id": q.get("id"), "text": q.get("text"), "answer": (values.get("answers") or {}).get(q.get("id"))}
                     for q in item["content"].get("questions") or [] if isinstance(q, dict)])
     if action in ("submit", "revise"):
-        lines = [t("card.history_receipt", item=item_id, status=t("done." + action))]
+        status = t("done.external_receipt") if receipt else t("done." + action)
+        lines = [t("card.history_receipt", item=item_id, status=status)]
         if action == "submit":
             answers = values.get("answers") or {}
             for question in item["content"].get("questions") or []:
@@ -1689,7 +1727,8 @@ async def on_action(c, project_id: str, item_id: str, action: str, values: dict[
         return await _decision_action(c, task, item, action, values, source_message_id, settings=settings)
     if item["kind"] == "next_step":
         return await _next_step_action(c, task, item, action, values, source_message_id, settings=settings)
-    return await handler[item["kind"]](c, task, item, action, values, source_message_id)
+    result = await handler[item["kind"]](c, task, item, action, values, source_message_id)
+    return {**result, "external_receipt": True} if receipt else result
 
 
 async def _questions_action(c, task, item, action, values, source_message_id):

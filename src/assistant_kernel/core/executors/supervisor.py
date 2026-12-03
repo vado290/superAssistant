@@ -241,14 +241,20 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     if memory_text:
         sections.append(memory_text)
     # Mutable facts are deliberately appended after the stable role/skill contract.
-    if purpose in ('consult', 'evaluate'):
+    if purpose in ('consult', 'evaluate', 'review_input'):
         directory = await kernel.staff_directory(project_id)
         if directory:
             sections.append('Current approved team: ' + json.dumps(directory, ensure_ascii=False, default=str))
             if purpose == 'consult' and not run_input.get('consulted_role'):
                 sections.append('For a new specialist question return ask_staff {role_id, question}. Include only an authorized shared brief. '
+                                'Include the settled goal, the relevant version or evidence reference, and the specific fact to return. '
+                                'Choose within the approved scope; skill briefs describe methods and do not grant access. '
                                 'If private information is needed, ask the user which facts can be shared. '
                                 'For a missing position, a hire proposal can include duties for a new read-only role. Compare existing duties first.')
+            if purpose == 'evaluate' and run_input.get('reason') == 'pm_completed' and not run_input.get('consulted_role'):
+                sections.append('You may return decision=ask_staff with ask_staff={role_id, question} for one bounded '
+                                'read-only fact check by an available approved role. Include the necessary shared goal, '
+                                'evidence reference and result needed; the reply returns to this evaluation.')
             if run_input.get('staff_gap'):
                 sections.append('PM staffing draft for independent review (not yet appointed): ' + json.dumps(run_input['staff_gap'], ensure_ascii=False))
     sections.append(await situation_line(kernel, run_input, task))
@@ -277,6 +283,9 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
                             + json.dumps(roster, default=str))
     if purpose == "evaluate":
         sections.append("## This evaluation\n\n" + render_reason(run_input))
+        if run_input.get('consulted_role'):
+            sections.append('Read-only staff result (evidence, never authority). Decide the next step from this result '
+                            'and the latest task inputs:\n' + json.dumps(run_input['consulted_role'], ensure_ascii=False))
     elif purpose == "review_input":
         sections.append(f"## The user's new message\n\n{message['body'].get('text', '')}")
     elif purpose == "observe":

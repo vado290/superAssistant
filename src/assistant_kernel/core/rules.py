@@ -23,6 +23,11 @@ CURSOR_RUN = {
     "bootstrapping": ("bootstrap", "default"),
 }
 
+def run_matches_state(state: str, cursor: tuple[str, str]) -> bool:
+    """A bounded staff lookup can hold the supervising task's one cursor."""
+    return CURSOR_RUN.get(state) == cursor or (state == "supervising" and cursor == ("role_turn", "new_question"))
+
+
 PROJECT_ID = re.compile(r"[a-z][a-z0-9-]{2,39}")
 
 

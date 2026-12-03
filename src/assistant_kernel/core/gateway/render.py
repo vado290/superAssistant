@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from assistant_kernel.core.cards import waits_for_external_receipt
 from assistant_kernel.core.gateway.card_details import contract_sha, design_sha
 from assistant_kernel.core.i18n import stage_name as i18n_stage_name, t
 
@@ -38,11 +39,6 @@ def _fit(text: str) -> tuple[str, str | None]:
     return text[:MESSAGE_LIMIT - 40].rstrip() + "\n" + t("card.long"), text
 
 
-def waits_for_external_receipt(item: dict[str, Any]) -> bool:
-    content = item["content"]
-    return bool(content.get("wait_for_receipt") and (content.get("receipt_requirement") or {}).get("kind") == "external")
-
-
 def question_pages(item: dict[str, Any]) -> list[list[dict[str, Any]]]:
     questions = item["content"]["questions"]
     return [questions[i:i + MODAL_FIELDS] for i in range(0, len(questions), MODAL_FIELDS)] or [[]]
@@ -66,7 +62,10 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
     """{'text', 'buttons', 'attachment'} for one card item."""
     content, item_id = item["content"], item["item_id"]
     message = content.get("message") or ""
-    if item["kind"] == "questions":
+    if waits_for_external_receipt(item):
+        text, attachment = _fit(f"**{t('card.receipt_title')}**\n{message}")
+        buttons = [button(item_id, "revise", t("card.provide_receipt")), button(item_id, "stop")]
+    elif item["kind"] == "questions":
         lines = [f"**{t('card.questions_title')}**\n{message}".rstrip()]
         for number, q in enumerate(content["questions"], 1):
             line = f"{number}. {q['text']}" + ("" if q.get("required", True) else t("card.optional"))
@@ -77,11 +76,9 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
                 line += "\n   " + t("card.recommended") + hint
             lines.append(line)
         pages = question_pages(item)
-        waiting_for_external_receipt = waits_for_external_receipt(item)
-        lines.append(t("card.external_evidence_help" if waiting_for_external_receipt else "card.edit_answers_help"))
-        buttons = [] if waiting_for_external_receipt else [
-            button(item_id, f"answer:{i}", answer_label(i, len(page), len(pages)))
-            for i, page in enumerate(pages)]
+        lines.append(t("card.edit_answers_help"))
+        buttons = [button(item_id, f"answer:{i}", answer_label(i, len(page), len(pages)))
+                   for i, page in enumerate(pages)]
         buttons += [button(item_id, "revise", t("card.other_thoughts")), button(item_id, "stop")]
         text, attachment = _fit("\n".join(lines))
     elif item["kind"] == "next_step":

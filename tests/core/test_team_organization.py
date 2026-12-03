@@ -343,3 +343,71 @@ async def test_reader_parse_failure_only_releases_after_verified_exit(kernel, pr
         if index==1:
             with pytest.raises(LeaseLost):
                 await kernel.complete(failed, {})
+
+@pytest.mark.parametrize("result", ["completed", "failed", "cancelled", "unavailable"])
+async def test_supervisor_checks_deployment_with_staff_before_parking(kernel, project_files, result, fake_harness, tmp_path):
+    from psycopg.types.json import Jsonb
+    from assistant_kernel.core import invariants
+    from .test_personnel import employee, finish_first_assignment, propose, spec
+
+    await enrolled(kernel, project_files)
+    role = 'deployment_reader'
+    employee(project_files, role)
+    appointment = await propose(kernel, **spec('hire', role))
+    await kernel.act('p1', appointment['item_id'], 'approve')
+    await finish_first_assignment(kernel, appointment)
+    started = await kernel.receive('p1', role='pm', text='Verify the callbacks and read-only positions.',
+                                   user_id='owner', chat_id='origin')
+    task_id = started['task_id']
+    # Start replay at the completed Build evaluation, before the historical 17:58 wait decision.
+    original = {'reason': 'pm_completed', 'summary': 'Two real callbacks. No private GET. No host view.'}
+    async with kernel.db.tx() as conn:
+        docs = {'implementation_report': {'sha256': 'report-revision', 'bundle_sha': 'unvalidated-V9'}}
+        await conn.execute("UPDATE core.tasks SET stage='build',documents=documents || %s WHERE task_id=%s",
+                           (Jsonb(docs), task_id))
+        await conn.execute("UPDATE core.runs SET input=%s WHERE task_id=%s AND purpose='evaluate'",
+                           (Jsonb(original), task_id))
+    supervisor = await kernel.claim('control', run_types=('supervisor',))
+    brief = 'Candidate V9: check the approved mount and effective read access; return metadata only.'
+    selected = 'retired_reader' if result == 'unavailable' else role
+    await kernel.complete(supervisor, {'decision':'ask_staff', 'ask_staff':{'role_id':selected,'question':brief}})
+    async with kernel.db.tx() as conn:
+        assert await invariants.violations(conn) == []
+    if result == 'unavailable':
+        resumed = await kernel.claim('control', run_types=('supervisor',))
+        assert resumed['input']['consulted_role'] == {'role_id':selected, 'outcome':'unavailable'}
+        return
+    lookup = await kernel.claim('employee', pilot_worker=True, run_types=('role_turn',))
+    assert lookup['task_id'] == supervisor['task_id'] and lookup['input']['shared_question'] == brief
+    assert lookup['input']['stage_basis']['candidate_sha'] == 'unvalidated-V9'
+    assert 'summary' not in lookup['input']
+    if result == 'cancelled':
+        await kernel.cancel_task(task_id)
+    if result == 'failed':
+        await kernel.fail(lookup, {'type':'unavailable'}, retryable=False)
+    else:
+        work = {'outcome':'completed','summary':'Mount and runtime identity match. No account query performed.'}
+        public = tmp_path/'public'
+        public.mkdir()
+        ctx = ExecutionContext(kernel, {'settings':kernel.settings, 'pilot_public_root':public,
+                               'pilot_harness':fake_harness,'pilot_briefs':{}})
+        fake_harness.script('supervisor', work)
+        output = await execute_pilot_turn(lookup,ctx)
+        prompt = fake_harness.calls[-1].prompt
+        assert brief in prompt and 'unvalidated-V9' in prompt and original['summary'] not in prompt
+        await kernel.complete(lookup, output)
+    resumed = await kernel.claim('control', run_types=('supervisor',))
+    if result == 'cancelled':
+        assert resumed is None and (await kernel.get_task(task_id))['state'] == 'cancelled'
+        return
+    assert resumed['purpose'] == 'evaluate' and resumed['task_id'] == supervisor['task_id']
+    assert resumed['input']['summary'] == original['summary']
+    evidence = resumed['input']['consulted_role']
+    assert evidence['role_id'] == role
+    if result == 'completed':
+        assert evidence['report'] == work['summary']
+        assert evidence['stage_basis'] == lookup['input']['stage_basis']
+    else:
+        assert evidence['outcome'] == 'unavailable'
+    async with kernel.db.tx() as conn:
+        assert await invariants.violations(conn) == []

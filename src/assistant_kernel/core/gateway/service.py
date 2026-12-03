@@ -130,9 +130,11 @@ class GatewayService:
         card, item = await self._item(route[0], item_id)
         if item is None:
             return Reply(t("gw.stale"))
+        if render.waits_for_external_receipt(item) and (action == "revise" or action == "answer:0"):
+            return Reply(modal={"custom_id": f"coremodal:{item_id}:revise", "title": t("card.provide_receipt"),
+                                "fields": [{"id": "text", "required": True, "default": "", "paragraph": True,
+                                            "label": t("gw.receipt_label"), "placeholder": t("gw.receipt_hint")}]})
         if action.startswith("answer:"):
-            if render.waits_for_external_receipt(item):
-                return Reply(t("gw.external_wait_answer"))
             pages = await self._answer_pages(route[0], card, item) if item["kind"] == "questions" else []
             return Reply(modal=pages[page]) if 0 <= page < len(pages) else Reply(t("gw.stale"))
         if action == "revise":
@@ -156,6 +158,10 @@ class GatewayService:
         card, item = await self._item(project_id, item_id)
         if item is None:
             return Reply(t("gw.stale"))
+        if render.waits_for_external_receipt(item) and kind == "answer":
+            # Accept the form that was already open when the gateway was upgraded.
+            return await self._act(project_id, item_id, "revise", {"text": values.get("receipt_run", "")},
+                                   user_id, interaction_id)
         pages = render.question_pages(item)
         page = int(rest[0])
         if not 0 <= page < len(pages):
@@ -187,11 +193,16 @@ class GatewayService:
             return Reply(f"{t('gw.stale')} ({exc})")
         except ValueError as exc:
             return Reply(t("gw.cannot", error=exc))
+        if result.get("external_receipt"):
+            # The transaction is committed. The regular card sync publishes the same recorded outcome.
+            return Reply(t("done.external_receipt"))
         await self.sync_cards(project_id)
         if result.get("access_status") in {"expired", "stale"}:
             return Reply(t("access.not_approved", status=result["access_status"]))
         if result.get("handoff") == "permission_lost":
             return Reply(t("mx.handoff_permission_lost"))
+        if result.get("action") == "duplicate":
+            return Reply(t("gw.answer_duplicate"))
         return Reply(render.done_reply(action))
 
     # ------------------------------------------------------------ outbound
@@ -247,13 +258,15 @@ class GatewayService:
         for item_id, item in enriched.items():
             if item_id in display["messages"]:
                 shown = display['messages'][item_id]
-                needs_view = ((render.contract_sha(item) and not shown.get('contract_view')) or
+                needs_view = ((render.waits_for_external_receipt(item) and not shown.get('receipt_view')) or
+                              (render.contract_sha(item) and not shown.get('contract_view')) or
                               (render.design_sha(item) and not shown.get('design_view')) or
                               (item['kind'] == 'questions' and not shown.get('editable_answers')))
                 if (needs_view and
                         shown['channel_id'] == channels.supervisor_channel_id and hasattr(self.transport, 'refresh_card')):
                     await self.transport.refresh_card(shown['channel_id'], shown['message_id'], render.render_item(item))
                     shown['editable_answers'] = item['kind'] == 'questions'
+                    shown['receipt_view'] = render.waits_for_external_receipt(item)
                     shown['contract_view'] = bool(render.contract_sha(item))
                     shown['design_view'] = bool(render.design_sha(item))
                     changed = True
@@ -262,6 +275,7 @@ class GatewayService:
             message_id = await self.transport.send(channels.supervisor_channel_id, body["text"], body["buttons"],
                                                    body["attachment"])
             display["messages"][item_id] = {"channel_id": channels.supervisor_channel_id, "message_id": message_id,
+                                            "receipt_view": render.waits_for_external_receipt(item),
                                             "item": {"kind": item["kind"]}, "editable_answers": item["kind"] == "questions",
                                             "contract_view": bool(render.contract_sha(item)),
                                             "design_view": bool(render.design_sha(item))}

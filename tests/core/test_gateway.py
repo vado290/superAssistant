@@ -96,21 +96,82 @@ async def test_questions_are_answered_in_a_prefilled_modal(gateway, sim, kernel)
     assert run["input"]["answers"] == {"c_q1": "团队和老板"}
 
 
-async def test_external_receipt_wait_offers_revision_only(gateway, sim):
-    await say(gateway, "检查外部联网入口")
-    condition = "需要 Kernel 确认联网执行入口"
-    sim.script("supervisor:evaluate", {"decision": "wait_for_receipt", "condition": condition})
+async def test_upgrade_refreshes_open_external_wait_once(gateway, sim, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    await say(gateway, "Wait for the deployment metadata.")
+    sim.script("supervisor:evaluate", {"decision": "wait_for_receipt", "condition": "Runtime mount missing"})
+    await sim.drain()
+    await gateway.sync_cards()
+    card = await gateway.kernel.card("p1")
+    shown, = card["display"]["messages"].values()
+    shown.pop("receipt_view")
+    await gateway.kernel.set_card_display(card["interaction_id"], card["display"])
+    refresh = AsyncMock()
+    monkeypatch.setattr(gateway.transport, "refresh_card", refresh, raising=False)
+    await gateway.sync_cards()
+    await gateway.sync_cards()
+    refresh.assert_awaited_once()
+    button, stop = refresh.await_args.args[2]["buttons"]
+    assert button["label"] == i18n.t("card.provide_receipt") and stop["label"] == "Stop task"
+
+
+
+
+@pytest.mark.parametrize("old_form", [False, True])
+async def test_external_wait_submission_is_visible_after_late_ack(gateway, sim, old_form):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import discord
+    from assistant_kernel.core.gateway.discord_app import CoreModal
+
+    received = await say(gateway, "Verify the live callbacks and read-only positions.")
+    condition = "The executor cannot see the deployment path or runtime identity."
+    sim.script("supervisor:evaluate", {"decision": "wait_for_receipt", "receipt_kind": "external",
+                                      "condition": condition})
     await sim.drain()
     await gateway.sync_cards()
     card = gateway.transport.last_card()
-    assert [b["label"] for b in card["buttons"]] == ["Other thoughts…", "Stop task"]
-
+    assert [b["label"] for b in card["buttons"]] == [i18n.t("card.provide_receipt"), "Stop task"]
+    assert condition in card["text"] and "optional" not in card["text"]
     item_id = card["buttons"][0]["custom_id"].split(":")[1]
-    old_answer = await gateway.on_button(
-        channel_id=SUP_CH, user_id=USER, interaction_id="old-answer",
-        custom_id=f"core:{item_id}:answer:0")
-    assert old_answer.text == i18n.t("gw.external_wait_answer")
-    assert (await gateway.kernel.card("p1"))["items"][0]["item_id"] == item_id
+    # An old Answer button must still open a usable form.
+    spec = (await gateway.on_button(channel_id=SUP_CH, user_id=USER, interaction_id="open",
+                                    custom_id=f"core:{item_id}:answer:0")).modal
+    assert spec["title"] == i18n.t("card.provide_receipt")
+    blank = await gateway.on_modal(channel_id=SUP_CH, user_id=USER, interaction_id="blank",
+                                  custom_id=spec["custom_id"], values={"text": " "})
+    assert i18n.t("gw.receipt_empty") in blank.text
+    assert (await sim.task(received["task_id"]))["state"] == "awaiting_user"
+
+    if old_form:
+        spec = {"custom_id": f"coremodal:{item_id}:answer:0", "title": "Answer",
+                "fields": [{"id": "receipt_run", "label": "Receipt", "required": False}]}
+    evidence = "The host checked the path and readable file metadata for this container."
+    modal = CoreModal(SimpleNamespace(service=gateway), spec)
+    next(iter(modal.inputs.values()))._value = evidence
+    expired = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"),
+                               {"code": 10062, "message": "Unknown interaction"})
+    interaction = SimpleNamespace(id=9001, channel_id=SUP_CH, created_at=discord.utils.utcnow(),
+                                  user=SimpleNamespace(id=USER, send=AsyncMock()),
+                                  response=SimpleNamespace(defer=AsyncMock(side_effect=expired)),
+                                  followup=SimpleNamespace(send=AsyncMock(side_effect=expired if old_form else None)))
+    await modal.on_submit(interaction)
+    interaction.followup.send.assert_awaited_once_with(i18n.t("done.external_receipt"), ephemeral=True)
+    if old_form:
+        assert interaction.user.send.await_args.args[0] == i18n.t("done.external_receipt")
+    else:
+        interaction.user.send.assert_not_awaited()
+    assert i18n.t("done.external_receipt") in await gateway.kernel.card_item_status(pid="p1", item_id=item_id)
+    assert (await sim.task(received["task_id"]))["state"] == "supervising"
+    await gateway.sync_cards()
+    assert i18n.t("done.external_receipt") in card["text"] and not card["buttons"]
+    run = await gateway.kernel.claim("worker")
+    assert run["input"]["reason"] == "revise" and run["input"]["text"] == evidence
+    assert run["input"]["unanswered"] == [condition]
+    await gateway.deliver_outbox()
+    assert any(i18n.t("done.external_receipt") in msg["text"] for msg in gateway.transport.in_channel(SUP_CH))
+
 
 
 async def test_questions_can_be_answered_with_other_thoughts(gateway, sim):

@@ -191,12 +191,12 @@ async def test_late_modal_receives_answer_even_when_discord_rejects_ack():
     interaction = SimpleNamespace(id=14, channel_id=2, created_at=discord.utils.utcnow(),
                                   user=SimpleNamespace(id=7, send=AsyncMock()),
                                   response=SimpleNamespace(defer=AsyncMock(side_effect=failure)),
-                                  followup=SimpleNamespace(send=AsyncMock()))
+                                  followup=SimpleNamespace(send=AsyncMock(side_effect=failure)))
     await modal.on_submit(interaction)
     service.on_modal.assert_awaited_once_with(channel_id="2", user_id="7", interaction_id="14",
                                               custom_id=spec["custom_id"], values={"q1": "@saved"})
+    interaction.followup.send.assert_awaited_once_with("Accepted", ephemeral=True)
     interaction.user.send.assert_awaited_once()
-    interaction.followup.send.assert_not_awaited()
 
 
 async def test_late_open_offers_one_fresh_button_for_current_item():

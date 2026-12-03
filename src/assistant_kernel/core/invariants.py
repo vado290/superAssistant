@@ -25,7 +25,7 @@ async def violations(c) -> list[str]:
         items = [i for i in (card or {}).get("items", []) if i["target"] == {"kind": "task", "id": str(task["task_id"])}]
         cursors = [(r["run_type"], r["purpose"]) for r in runs] + [("card_item", i["kind"]) for i in items]
         expected = rules.CURSOR_RUN.get(task["state"])
-        ok = (len(cursors) == 1 and (cursors[0] == expected if expected else cursors[0][0] == "card_item"))
+        ok = (len(cursors) == 1 and (rules.run_matches_state(task["state"], cursors[0]) if expected else cursors[0][0] == "card_item"))
         if not ok:
             problems.append(f"task {task['task_id']} in {task['state']} has cursors {cursors}")
     return problems

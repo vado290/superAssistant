@@ -169,7 +169,6 @@ gw.evolve: 'A review is scheduled: the PM looks back at recent runs and proposes
 gw.cancel_confirm: 'Cancel the current task? Send: /cancel {word}'
 gw.no_permission: You may not act on this card.
 gw.modal_answer: Answer the questions
-gw.external_wait_answer: This task is waiting for external evidence. Use "Other thoughts…" to provide the evidence or change the scope.
 gw.modal_other: Other thoughts
 gw.modal_revise: Change the next step
 gw.other_label: No need to answer — tell me what you think
@@ -472,5 +471,10 @@ discord.modal_retry: "Discord timed out while opening this form. Reopen it to st
 discord.reopen_form: "Reopen form"
 gw.answer_duplicate: "This submission was already received. Check the current project card."
 card.edit_answers_help: Open Answer to edit the suggested text or submit it as shown. For multiple pages, submit each page.
-card.external_evidence_help: Waiting for an external receipt. Use Other thoughts to provide evidence or revise the request.
 gw.long_suggestion: The suggestion exceeds 4,000 characters. Enter your answer using the card as a reference.
+card.receipt_title: Waiting for external evidence
+card.provide_receipt: Provide evidence
+gw.receipt_label: Evidence or requested change
+gw.receipt_hint: Give the result or its location. Omit passwords and keys.
+gw.receipt_empty: The task is still waiting. Enter evidence or a requested change.
+done.external_receipt: Evidence received. The Supervisor is queued to review it.

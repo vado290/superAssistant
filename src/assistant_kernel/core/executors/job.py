@@ -287,6 +287,8 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
         if (run['input']['generation'] != binding['generation'] or run['input']['config_sha256'] != config.config_sha256):
             raise ValueError('Selected specialist or shared scope changed')
         brief = run['input']['shared_question']
+        if run['input'].get('stage_basis'):
+            brief += '\nTask versions for this check:\n' + json.dumps(run['input']['stage_basis'])
     elif run['run_type'] == 'job' and ctx.services.get('team_project') == project:
         spec = run['input']['spec']
         brief = json.dumps({'scheduled_task': spec['prompt'], 'planned_at': run['input']['planned_at'],

@@ -50,6 +50,22 @@ def capture(settings, project, config):
     return value
 
 
+def routing_briefs(rows):
+    """Expose descriptions from the appointed versions without sharing their paths or bodies."""
+    from assistant_kernel.core import skills
+    for row in rows:
+        briefs = {}
+        for path in row.pop('pinned_skills') or ():
+            try:
+                skill = skills.parse(Path(path))
+            except FileNotFoundError:
+                continue
+            if skill.label in (row.get('installed_skills') or ()) and skill.description:
+                briefs[skill.label] = ' '.join(skill.description.split())[:240]
+        row['skill_briefs'] = briefs
+    return rows
+
+
 def restore(value):
     return AgentConfig(**{**value, **{key: tuple(value[key]) for key in (
         'allowed_tools', 'skill_labels', 'selected_skill_paths', 'disabled_skill_paths')}})

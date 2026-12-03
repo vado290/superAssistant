@@ -16,6 +16,12 @@ from assistant_kernel.core.db import event, one
 ITEM_KINDS = ("questions", "next_step", "decision")
 
 
+def waits_for_external_receipt(item: dict[str, Any]) -> bool:
+    content = item["content"]
+    return (item["kind"] == "questions" and bool(content.get("wait_for_receipt"))
+            and (content.get("receipt_requirement") or {}).get("kind", "external") == "external")
+
+
 class StaleItem(Exception):
     """The clicked item no longer exists on the project's open card."""
 

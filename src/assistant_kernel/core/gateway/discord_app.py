@@ -127,13 +127,17 @@ class CoreModal(discord.ui.Modal):
             log.error("Modal processing failed id=%s type=%s", interaction.id, type(exc).__name__)
             reply = Reply(i18n.t("discord.error_reply"))
         text = reply.text or i18n.t("done.default")
-        if acknowledged:
-            try:
-                await interaction.followup.send(text, ephemeral=True)
-                return
-            except (discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientConnectionError):
-                pass
-        # A late HTTP callback cannot be repaired. The submitting user can still receive the outcome.
+        try:
+            followup = interaction.followup.send(text, ephemeral=True)
+            if acknowledged:
+                await followup
+            else:
+                # Discord may have accepted the defer even when its HTTP response was lost.
+                await asyncio.wait_for(followup, timeout=3)
+            return
+        except (discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientConnectionError):
+            pass
+        # The interaction token could not deliver the outcome. Fall back to a private receipt.
         try:
             await interaction.user.send(text, allowed_mentions=discord.AllowedMentions.none())
         except (discord.HTTPException, asyncio.TimeoutError, aiohttp.ClientConnectionError) as exc:
