@@ -69,8 +69,12 @@ def test_git_recovery_keeps_exact_range_after_later_commit(tmp_path, monkeypatch
         reconcile_publication(None,task,run)
 
 
-@pytest.mark.parametrize('corrected', [False, True])
-async def test_card_delegated_report_preserves_correction(kernel, sim, corrected):
+@pytest.mark.parametrize('reason', ['deliver', 'correction', 'blocked'])
+async def test_card_delegated_report_preserves_correction(kernel, sim, reason, fake_harness, project_files, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from assistant_kernel.core.dispatch import ExecutionContext
+    from assistant_kernel.core.executors import job
+    from assistant_kernel.core.executors.pm import execute_pm
     from .test_operations import start_operation
     from .sim import pm, report, next_step
     from assistant_kernel.core.db import one
@@ -88,25 +92,46 @@ async def test_card_delegated_report_preserves_correction(kernel, sim, corrected
     await sim.step()
     item = await sim.item('p1')
     assert item['content']['role_assignment']['role_id'] == 'analyst'
-    await kernel.act('p1', item['item_id'], 'execute')
+    assert 'execution note' in item['content']['message']
+    note = 'Change the title only'
+    await kernel.act('p1', item['item_id'], 'execute', {'text': note})
     run = await kernel.claim('worker', pilot_worker=True)
     assert kernel.pilot_assignment(run) == ('analyst', str(task['task_id']))
-    if corrected:
+    if reason == 'correction':
         kernel.triage = False
         await kernel.receive('p1', role='pm', text='Correct the threshold for A11')
     result = {'outcome':'completed','summary':'Weekly V3','changes':[
         {'path':'weekly.txt','expected_sha256':None,'content':'Weekly V3 A04 A11'}]}
-    await kernel.complete(run, {**result, 'session_id':'thread','config_sha256':sha,
-        'pilot_receipt':{'generation':1,'config_sha256':sha,'native_id':'thread','work':result}})
+    if reason == 'blocked':
+        result = {'outcome': 'needs_pm', 'question': 'Which fiscal week?', 'progress': 'Totals checked'}
+    monkeypatch.setattr(job, 'load_product_agent', lambda *args: SimpleNamespace(agent_id='analyst',
+        config_sha256=sha, role_text='Analyst', skills_text='', model='test', provider='openai',
+        timeout_seconds=60, reasoning_effort=None, model_context_window_tokens=None,
+        model_auto_compact_token_limit=None, selected_skill_paths=(), disabled_skill_paths=()))
+    (tmp_path/'public'/'analyst').mkdir(parents=True)
+    ctx = ExecutionContext(kernel, {'settings': kernel.settings, 'pilot_public_root': tmp_path/'public',
+                                    'pilot_harness': fake_harness, 'harness': fake_harness})
+    fake_harness.script('supervisor', result)
+    await kernel.complete(run, await job.execute_pilot_turn(run, ctx))
+    assert note in fake_harness.calls[-1].prompt
     current = await kernel.get_task(task['task_id'])
     async with kernel.db.tx() as c:
         recorded = await one(c,'SELECT status,result,error FROM core.runs WHERE run_id=%s', (run['run_id'],))
         accepted = await one(c,'SELECT accepted_run FROM core.pilot_role_work WHERE project_id=%s AND role_id=%s', ('p1','analyst'))
     assert recorded['status'] == 'succeeded', recorded['error']
-    if corrected:
+    if reason != 'deliver':
         assert current['stage'] == 'operate' and current['state'] == 'pm'
         assert accepted is None and 'implementation_report' not in current['documents']
-        assert recorded['result']['changes'][0]['content'] == 'Weekly V3 A04 A11'
+        follow = await kernel.claim('pm', run_types=('pm_turn',))
+        assert follow['input']['candidate_run'] == str(run['run_id'])
+        fake_harness.script('pm', {'outcome': 'needs_input', 'summary': 'Reviewing',
+                                   'questions': [{'id': 'week', 'text': 'Which week?'}]})
+        await execute_pm(follow, ctx)
+        prompt = fake_harness.calls[-1].prompt
+        if reason == 'blocked':
+            assert 'Which fiscal week?' in prompt and 'Totals checked' in prompt
+        else:
+            assert 'Weekly V3 A04 A11' in prompt and 'Correct the threshold for A11' in prompt
     else:
         assert current['state'] == 'validating'
         assert accepted['accepted_run'] == run['run_id']

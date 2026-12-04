@@ -1,4 +1,5 @@
 # Interface text and the headings Kernel parses (ROUND6). The interface is English; models reply in the user's language.
+card.delegated_brief: 'Role {role} will receive the card instruction, any supplied execution note and approved target files in the shared project thread. Use Revise to change the instruction before execution. Proposed changes return for validation.'
 heading.purpose: Purpose
 heading.goals: Business goals and success criteria
 heading.users: Users and usage scenarios

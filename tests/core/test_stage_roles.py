@@ -307,13 +307,17 @@ async def test_formal_stage_brief_pins_correction_and_rejects_late_input(kernel,
     card = await sim.item('p1')
     await kernel.act('p1', card['item_id'], 'execute')
     correction = 'Correction before claim: use fiscal weeks and include A11.'
-    await kernel.receive('p1', role='pm', text=correction, user_id='owner')
+    from assistant_kernel.core.images import image_path
+    from .test_image_input import stored
+    screenshot = stored(kernel.settings)
+    await kernel.receive('p1', role='pm', text=correction, user_id='owner', images=[screenshot])
 
     run = await kernel.claim('stage-worker', pilot_worker=True)
     work = {'outcome': 'completed', 'summary': 'Requirements complete', 'markdown': 'Fiscal-week requirements'}
     fake_harness.script('supervisor', work)
     result = await job.execute_pilot_turn(run, ctx)
     assert correction in fake_harness.calls[-1].prompt
+    assert tuple(fake_harness.calls[-1].image_paths) == (image_path(kernel.settings, 'p1', screenshot),)
 
     late = 'Correction during execution: also include A12.'
     await kernel.receive('p1', role='pm', text=late, user_id='owner')

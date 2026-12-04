@@ -973,6 +973,20 @@ class Kernel:
         except UniqueViolation:
             return None  # a concurrent claim took the same mutex/task; try again on the next poll
 
+    async def delegated_handoff(self, run: dict, source: str) -> dict:
+        """Read the employee result pinned by this PM continuation, within this task."""
+        async with self.db.tx() as c:
+            row = await one(c, """SELECT input->'role_assignment'->>'role_id' AS role, result
+                FROM core.runs WHERE project_id=%s AND task_id=%s AND run_id=%s
+                AND run_type='pm_turn' AND input ? 'role_assignment' AND status='succeeded'""",
+                (run['project_id'], run['task_id'], source))
+        if not row:
+            return {'source_run': source, 'status': 'Employee result unavailable'}
+        result = row['result']
+        fields = ('question', 'progress', 'credential_request') if result.get('outcome') == 'needs_pm' else ('summary', 'changes')
+        return {'source_run': source, 'role': row['role'], 'outcome': result.get('outcome'),
+                **{k: result[k] for k in fields if k in result}}
+
     async def stage_inputs(self, run: dict[str, Any]) -> list[dict[str, Any]]:
         """Return only the correction messages captured by a formal stage card."""
         message_ids = run['input'].get('known_inputs') or []

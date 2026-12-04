@@ -2,9 +2,10 @@
 name: assistant-task-continuity
 description: The fixed sections and numbering rules of every artifact (charter, requirements, industry brief, design, implementation report, review report, improvement proposal); the PM writes and the Supervisor reads artifacts by them.
 metadata:
-  version: "2.19.0"
+  version: "2.20.4"
   load: {roles: [pm, supervisor]}
   changelog:
+    - "2.20.4 2026-12-04 Carry current card constraints and employee results across handoffs"
     - "2.19.0 2026-11-18 Align bounded operation, evidence and final release boundaries"
     - "2.18.0 2026-11-17 Align model routing and stable-prefix method with actual runtime boundaries"
     - "2.17.0 2026-11-16 Design section 3 and the quick track's brief solution carry the Model plan when a step calls a model; section 9 names each agent job's profile (assistant-model-routing)"
@@ -32,9 +33,11 @@ metadata:
 # Artifact conventions
 
 ## Purpose
-Artifacts are the only reliable hand-over between agents: you cannot see another's session, and they cannot see yours. The
-next reader can only rely on the artifacts, so each artifact's section names and numbers stay fixed — readers find things
-by section, cite by number and check item by item.
+Use the current task record, approved artifacts and the material supplied with the assignment. Keep artifact headings and item numbers stable so a colleague can find the cited evidence in a fresh session.
+
+When delegating, include current user constraints. Treat Supervisor inferences as assumptions. On return, PM compares the proposed edits with the latest user input or uses the employee's question and progress to resolve a blocker. Returned drafts still need normal validation and release approval.
+
+Plan an upgrade by tracing an ordinary request through each person who acts on it to the result the user receives. Choose the smallest change that works across those handoffs. Verify it through the normal entry point and preserve existing permissions, approvals and caller paths. Ask the user about conflicting requirements or unclear outcomes. Defer speculative edge cases until evidence shows they matter.
 
 **Language**: the text of artifacts is written in the language the user writes in; section headings stay in English
 exactly as listed here and in the output requirements (Kernel parses some of them: background archive, user-profile

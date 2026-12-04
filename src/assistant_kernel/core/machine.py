@@ -553,7 +553,7 @@ async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=
                         pending_messages=[str(m['message_id']) for m in extra])
             task = await _update(c, task, turn_count=task['turn_count'] + 1)
             await to_pm(c, task, {'kind': 'operation', 'instruction':
-                        'Review the retained candidate against the new task input.',
+                        'Review the employee handoff against the current task input and approved scope.',
                         'candidate_run': str(run['run_id'])}, stage='operate')
             return False
         if settings is None or result.get('outcome') != 'completed' or not operations.within_budget(task):
@@ -749,8 +749,7 @@ async def _supervisor_result(c, task, run, result, *, settings=None) -> None:
             content = item['content']
             content['role_assignment'] = dict(registered)
             content['role_inputs'] = [str(m['message_id']) for m in await pending_inputs(c, task['task_id'])]
-            content['message'] += (f"\n岗位 {selected} 将在项目共享线程读取本卡简报及获准目标文件，"
-                                   "提交文本候选供验证。")
+            content['message'] += '\n' + t('card.delegated_brief', role=selected)
             return await to_awaiting(c, task, item)
     if operations.active(task) and result.get("decision") == "propose_next":
         target = result.get("target_stage") or task["stage"]

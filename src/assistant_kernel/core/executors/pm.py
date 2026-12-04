@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -111,7 +112,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
         await asyncio.to_thread(drafts.ensure, settings, run["project_id"], task_id, kind,
                                 task["documents"].get(kind), reset=session_id is None)
     # The ledger is the handoff: a new session gets it in full, a resumed one already lived through it.
-    state_text = render_state(task, await kernel.task_ledger(task["task_id"]), STAGE_NAMES)
+    ledger = await kernel.task_ledger(task['task_id'])
+    state_text = render_state(task, ledger, STAGE_NAMES)
     state_file = await asyncio.to_thread(write_state, settings, run["project_id"], task_id, state_text)
     build = stage == "build"
     if build and operations.active(task) and not operations.authorized(task):
@@ -181,6 +183,18 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     prompt = render_prompt(f"# Project {run['project_id']} · PM turn ({STAGE_NAMES.get(matched, matched)})",
                            context, documents, render_turn(task, run_input, inputs), output, seen, previous,
                            state=state_text, state_file=state_file)
+    source_run = run_input.get('candidate_run')
+    if analysis and run_input.get('kind') == 'answers':
+        for turn in reversed(ledger['turns']):
+            previous_input = turn['input']
+            if previous_input.get('stage') != 'operate' or turn['result'].get('outcome') != 'needs_input':
+                break
+            source_run = previous_input.get('candidate_run')
+            if source_run or previous_input.get('kind') != 'answers':
+                break
+    if analysis and source_run:
+        handoff = await kernel.delegated_handoff(run, source_run)
+        prompt += '\n\n## Employee handoff (unverified work for this task)\n' + json.dumps(handoff, ensure_ascii=False)
     from assistant_kernel.core.images import select_images
     images, image_note, image_seen = select_images(await kernel.image_inputs(run), previous)
     prompt += image_note

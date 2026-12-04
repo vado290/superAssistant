@@ -228,6 +228,7 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
     # Pilot fixtures supply a manifest of shared brief text. Do not hydrate arbitrary vault references.
     assignment = run['input'].get('role_assignment')
     slot = run['input'].get('stage_assignment')
+    image_paths = ()
     if slot:
         from assistant_kernel.core import stage_roles
         if slot != {'role_id': role, 'config_sha256': row['config_sha256'], 'generation': binding['generation']}:
@@ -258,6 +259,11 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
                     entry['text'] = artifact['text']
                     budget -= len(artifact['text'].encode())
         stage_inputs = await ctx.kernel.stage_inputs(run)
+        from assistant_kernel.core.images import select_images, validate_refs
+        shared_images = [{**m, 'body': {k: m['body'][k] for k in ('text', 'images') if k in m['body']}}
+                         for m in stage_inputs]
+        images, image_note, _ = select_images(shared_images)
+        image_paths = await asyncio.to_thread(validate_refs, settings, project, images) if images else ()
         corrections = [{"message_id": str(message["message_id"]),
                         "text": message["body"].get("text"),
                         "images": message["body"].get("images") or []}
@@ -265,11 +271,13 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
         brief = json.dumps({'instruction': inp.get('instruction'), 'note': inp.get('note'),
                             **({'receipt_to_repair': inp['stage_receipt_error']} if 'stage_receipt_error' in inp else {}),
                             'corrections': corrections, 'basis': inp['stage_basis'], 'sealed_candidate': originals,
+                            'questions': [{'id': q['id'], 'text': q['text']} for q in inp.get('questions') or []],
                             'answers': inp.get('answers'),
+                            'supervisor_assumptions': inp.get('inferred_intent') or [],
                             'prior_stage_work': [dict(r) for r in prior],
                             'review_basis': inp.get('pilot_review_basis'),
                             'release_refs': (inp.get('release_item') or {}).get('content', {}).get('data')},
-                           ensure_ascii=False)
+                           ensure_ascii=False) + image_note
     elif assignment:
         if (assignment['generation'] != binding['generation'] or assignment['config_sha256'] != config.config_sha256
                 or run['input']['stage'] != 'build'):
@@ -281,6 +289,7 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
         if gitdelivery.config(settings, project):
             raise ValueError('Delegated text candidates require file delivery')
         brief = json.dumps({'approved_instruction': run['input']['instruction'],
+                            'user_card_note': run['input'].get('note') or '',
                             'approved_files': assignment['files'],
                             'acceptance': assignment['authority']['scope'].get('verification')}, ensure_ascii=False)
     elif run['run_type'] == 'role_turn' and run['purpose'] == 'new_question':
@@ -394,6 +403,7 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
             raise ValueError('Thread binding changed before rotation')
         native = None
     request = AgentTurnRequest(project_id=project, prompt=parts.render(), cwd=cwd, physical_session_id=native,
+        image_paths=image_paths,
         model=config.model, provider=config.provider, timeout_seconds=config.timeout_seconds,
         sandbox=sandbox, bounded_workspace=True, generation_workspace_only=bool(memory_sha) or binding['generation'] > 1 or bool(slot and role == 'review'),
         reasoning_effort=config.reasoning_effort, model_context_window_tokens=config.model_context_window_tokens,

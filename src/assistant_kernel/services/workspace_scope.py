@@ -478,8 +478,11 @@ class WorkspaceScopeService:
                     "optional": ["scripts/", "references/", "templates/", "evals/"],
                 },
                 {"path": "schemas/", "purpose": "Optional default for business input/output Schemas; keep existing explicit references"},
-                {"path": "scripts/", "purpose": "Optional default for shared business scripts; src/, content/ or an existing "
-                 "framework layout may suit other resources. Do not require a product/ wrapper or empty directories"},
+                {"path": "product/daily_report.py", "purpose": "File delivery example for a new standalone script. "
+                 "Run python product/daily_report.py from the vault root. This path has automatic Python map coverage."},
+                {"path": "daily_report.py", "purpose": "Git delivery example for a new standalone script. Run python "
+                 "daily_report.py from the repository root. In either mode, reuse an established package or scripts folder "
+                 "and preserve existing entry points. Group related modules only when they need a shared directory."},
                 {
                     "path": "mcp/<server-id>/",
                     "purpose": "Project MCP definition; requires a supported loading/delivery path and explicit Agent tool configuration",

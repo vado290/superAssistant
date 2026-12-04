@@ -184,5 +184,7 @@ def test_resource_guide_explains_v2_resource_placement(tmp_path: Path) -> None:
         "config.yaml", "role.md",
     ]
     assert "map_lookup" in resources["knowledge/map.yaml"]["purpose"]   # ROUND5: one index per project
+    assert 'python product/daily_report.py' in resources['product/daily_report.py']['purpose']
+    assert 'python daily_report.py' in resources['daily_report.py']['purpose']
     assert "knowledge/map/" not in resources
     assert "runs/ and runtime/" in resources
