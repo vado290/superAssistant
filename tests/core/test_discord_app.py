@@ -155,6 +155,22 @@ async def test_answer_reconnects_only_before_sending(monkeypatch):
         assert connect.await_count == 3
 
 
+async def test_initial_response_keeps_the_deadline_from_before_form_preparation():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from assistant_kernel.core.gateway.discord_app import _answer_deadline, initial_response
+
+    async def send():
+        assert _answer_deadline.get() == deadline
+
+    deadline = asyncio.get_running_loop().time() + 1.0
+    assert await initial_response(deadline, send)
+    assert _answer_deadline.get() is None
+    late_send = AsyncMock()
+    assert not await initial_response(asyncio.get_running_loop().time() - 1.0, late_send)
+    late_send.assert_not_awaited()
+
+
 async def test_public_fixture_prefills_the_discord_input_only_for_matching_requests():
     from assistant_kernel.core.gateway.service import GatewayService
 
@@ -199,26 +215,46 @@ async def test_late_modal_receives_answer_even_when_discord_rejects_ack():
     interaction.user.send.assert_awaited_once()
 
 
-async def test_late_open_offers_one_fresh_button_for_current_item():
+async def test_expired_click_offers_one_reopen_and_clock_skew_does_not_block_it():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
     from datetime import timedelta
     import discord
     from assistant_kernel.core.gateway.service import Reply
 
-    spec = {"custom_id": f"coremodal:{ITEM}:answer:0", "title": "Answer", "fields": []}
+    spec = {"custom_id": f"coremodal:{ITEM}:answer:0", "title": "Answer",
+            "fields": [{"id": "q1", "label": "Answer", "required": True}]}
     client = CoreDiscordClient(None, GatewayConfig("1", frozenset({"7"}), {"p": ProjectChannels("p", "1", "2")}))
     client.service.on_button = AsyncMock(return_value=Reply(modal=spec))
     client.service._item = AsyncMock(return_value=({}, {"item_id": ITEM}))
     client.service.transport.send = AsyncMock()
-    interaction = SimpleNamespace(id=14, channel_id=2, user=SimpleNamespace(id=7),
-                                  created_at=discord.utils.utcnow() - timedelta(seconds=5),
-                                  response=SimpleNamespace(send_modal=AsyncMock()))
+    client.service.on_modal = AsyncMock(return_value=Reply("Accepted"))
+
+    def click(event_id):
+        return SimpleNamespace(id=event_id, channel_id=2, user=SimpleNamespace(id=7),
+                               created_at=discord.utils.utcnow() - timedelta(seconds=5),
+                               response=AsyncMock(), followup=AsyncMock())
+
+    custom_id = f"core:{ITEM}:answer:0"
     try:
-        for _ in range(2):
-            await client.handle_button(interaction, f"core:{ITEM}:answer:0")
-        interaction.response.send_modal.assert_not_awaited()
+        for event_id in (14, 15):
+            interaction = click(event_id)
+            interaction.response.send_modal.side_effect = discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), {"code": 10062, "message": "Unknown interaction"})
+            await client.handle_button(interaction, custom_id)
+            interaction.response.send_modal.assert_awaited_once()
         client.service.transport.send.assert_awaited_once()
-        assert client.service.transport.send.await_args.args[2][0]["custom_id"] == f"core:{ITEM}:answer:0"
+        reopen_id = client.service.transport.send.await_args.args[2][0]["custom_id"]
+        assert reopen_id == custom_id
+        fresh = click(16)
+        await client.handle_button(fresh, reopen_id)
+        fresh.response.send_modal.assert_awaited_once()
+        modal = fresh.response.send_modal.await_args.args[0]
+        modal.inputs["q1"]._value = "receipt"
+        submit = click(17)
+        await modal.on_submit(submit)
+        submit.response.defer.assert_awaited_once()
+        client.service.on_modal.assert_awaited_once_with(channel_id="2", user_id="7", interaction_id="17",
+                                                        custom_id=spec["custom_id"], values={"q1": "receipt"})
     finally:
         await client.close()

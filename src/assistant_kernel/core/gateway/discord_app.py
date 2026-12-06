@@ -50,16 +50,16 @@ class AnswerConnector(aiohttp.TCPConnector):
                     raise
 
 
-def response_budget(interaction):
-    age = max(0, (discord.utils.utcnow() - interaction.created_at).total_seconds())
-    return max(0, 2.8 - age)
+def response_deadline():
+    # Discord and the host have independent wall clocks. Budget only local processing time.
+    return asyncio.get_running_loop().time() + 2.8
 
 
-async def initial_response(interaction, callback, *args, bound_ack=False, **kwargs):
-    budget = response_budget(interaction)
+async def initial_response(deadline, callback, *args, bound_ack=False, **kwargs):
+    budget = deadline - asyncio.get_running_loop().time()
     if budget <= 0:
         return False
-    marker = _answer_deadline.set(asyncio.get_running_loop().time() + budget)
+    marker = _answer_deadline.set(deadline)
     try:
         request = callback(*args, **kwargs)
         if bound_ack:
@@ -112,8 +112,9 @@ class CoreModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         # Snapshot this form before yielding. Each opening has a distinct Discord modal ID.
+        deadline = response_deadline()
         values = {key: str(item.value or "") for key, item in self.inputs.items()}
-        acknowledged = await initial_response(interaction, interaction.response.defer, bound_ack=True,
+        acknowledged = await initial_response(deadline, interaction.response.defer, bound_ack=True,
                                               ephemeral=True, thinking=True)
         if not acknowledged:
             log.warning("Modal acknowledgement unavailable id=%s age_ms=%d", interaction.id,
@@ -584,12 +585,13 @@ class CoreDiscordClient(discord.Client):
             await self.show_detail(interaction, custom_id.split(':')[1], action)
             return
         if action.startswith(MODAL_ACTIONS):
+            deadline = response_deadline()
             reply: Reply = await self.service.on_button(
                 channel_id=str(interaction.channel_id), user_id=str(interaction.user.id),
                 interaction_id=str(interaction.id), custom_id=custom_id)
             if reply.modal:
                 modal = CoreModal(self, reply.modal)
-                if not await initial_response(interaction, interaction.response.send_modal, modal):
+                if not await initial_response(deadline, interaction.response.send_modal, modal):
                     log.warning("Modal open unavailable id=%s age_ms=%d", interaction.id,
                                 (discord.utils.utcnow() - interaction.created_at).total_seconds() * 1000)
                     await self._offer_modal_retry(interaction, custom_id)
