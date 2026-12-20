@@ -15,10 +15,10 @@
 
 |Project|角色|Discord 频道|
 |---|---|---|
-|kernel|PM|1558255714844282920|
-|kernel|Supervisor|1558255728807125088|
-|trading-risk-bot|PM|1551543567145504849|
-|trading-risk-bot|Supervisor|1553660113917575269|
+|kernel|PM|`KERNEL_PM_CHANNEL_ID`|
+|kernel|Supervisor|`KERNEL_SUPERVISOR_CHANNEL_ID`|
+|trading-risk-bot|PM|`PROJECT_PM_CHANNEL_ID`|
+|trading-risk-bot|Supervisor|`PROJECT_SUPERVISOR_CHANNEL_ID`|
 
 顶层 `#kernel` 是管理入口；上表是两个 PROJECT 分类下的业务角色入口。
 

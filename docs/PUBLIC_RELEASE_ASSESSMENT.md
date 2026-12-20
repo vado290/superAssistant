@@ -17,7 +17,7 @@
 | 数据库配置在仓库外 | `settings.py` 从 `rag-stack/.env` 读 POSTGRES_DB/USER/PASSWORD；`rag-postgres` 定义在 `H:\AI\docker-compose.yml` | 用户不知道要建什么库 |
 | 默认 `kernel` 项目没有种子 | 全新安装时 `assistant-data/vaults/kernel` 不存在；它只在你单独发布的 project-kernel 仓库里，而且那里有你的个人背景 | 路由、共享背景、建新项目都依赖 kernel 项目 |
 | 部署脚本仅 Windows | `deploy.ps1`、`Backup-AssistantState.ps1`、`Initialize-*.ps1` 都是 PowerShell + 宿主机 docker | Linux/macOS 用户无法用 |
-| 示例配置含真实 ID | `deploy/core-discord.example.yaml` 里是你真实的 guild_id `1481086241414975562` | 需要脱敏 |
+| 示例配置含真实 ID | `deploy/core-discord.example.yaml` 曾包含实际的 `guild_id`（此处以 `GUILD_ID` 代替） | 需要脱敏 |
 | 没有 LICENSE | 仓库根目录无许可证 | 法律上别人无权使用/修改 |
 | 一次性迁移脚本混在 scripts/ | `r0453_*`、`round5_*`、`r0456_*` 等 | 新用户会困惑，误跑有风险 |
 | Codex CLI 版本未固定 | harness 依赖 `codex debug models`、`app-server config/read`、`skills.config`、`features.*` 等内部行为 | 用户装了新版 Codex 可能直接坏 |
