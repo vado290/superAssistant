@@ -111,7 +111,15 @@ def render_questions(task: dict[str, Any], cards: list[dict[str, Any]], actions:
     replaced = {c.get("replaces") for c in cards if c.get("replaces")}
     latest = cards[-1].get("item_id") if cards else None
     asked = [c for c in cards if c.get("item_kind") == "questions"]
-    lines = ["\n### Card questions (recorded by Kernel; questions from both the PM and the Supervisor)"]
+    waits = [item for item in asked if (item.get("content") or {}).get("wait_for_receipt")]
+    asked = [item for item in asked if not (item.get("content") or {}).get("wait_for_receipt")]
+    lines = ["\n### Technical dependencies (history, not user questions)"] if waits else []
+    for wait in waits[-QA_FULL:]:
+        action = acted.get(wait["item_id"]) or {}
+        lines.append(f"- {local_time(wait['at'])} dependency recorded: {_cut(wait['content']['message'], 300)}")
+        if action.get("text"):
+            lines.append(f"  - Update for verification: {_cut(action['text'], 300)}")
+    lines += ["\n### Card questions (recorded by Kernel; questions from both the PM and the Supervisor)"]
     if not asked:
         return lines + ["(no card questions in this task yet)"]
     early = len(asked) - QA_FULL

@@ -10,7 +10,7 @@ from typing import Any, Protocol
 
 from assistant_kernel.core import i18n
 from assistant_kernel.core.i18n import t
-from assistant_kernel.core.cards import StaleItem
+from assistant_kernel.core.cards import StaleItem, actionable, dependency, task_item
 from assistant_kernel.core.gateway import card_details, render
 from assistant_kernel.core.gateway.config import GatewayConfig
 from assistant_kernel.core.kernel import Kernel
@@ -42,24 +42,32 @@ class GatewayService:
     # ------------------------------------------------------------ inbound
 
     async def on_message(self, *, channel_id: str, user_id: str, message_id: str, text: str,
-                         attachments: list[dict] = ()) -> dict | None:
+                         attachments: list[dict] = (), reference: dict | None = None) -> dict | None:
         route = self.config.route(channel_id)
         if route is None or not self.config.allowed(user_id) or not (text.strip() or attachments):
             return None
         # Only an authorized channel gets a lock. Later text cannot overtake a pending image download.
         async with self._inbound_locks[channel_id]:
-            return await self._receive_message(channel_id, user_id, message_id, text, attachments, route)
+            return await self._receive_message(channel_id, user_id, message_id, text, attachments, route, reference)
 
-    async def _receive_message(self, channel_id, user_id, message_id, text, attachments, route):
+    async def _receive_message(self, channel_id, user_id, message_id, text, attachments, route, reference):
         project_id, role = route
+        quoted = reference is not None
+        if quoted and (reference.get("guild_id") != self.config.guild_id
+                       or reference.get("channel_id") != channel_id or not reference.get("message_id")):
+            return {"action": "invalid_reference"}
         command = text.strip().split()
         if command and command[0] == "/models" and len(command) > 1:
             return await self.kernel.receive(project_id, role="supervisor", text=" ".join(command[1:]),
                 channel="discord", chat_id=channel_id, user_id=user_id, external_event_id=f"msg:{message_id}")
         if command and command[0] in ("/status", "/pending", "/cancel", "/evolve", "/jobs", "/iterations", "/grants",
-                          "/secrets", "/models"):   # commands
+                          "/secrets", "/models", "/staff"):   # commands
             if command[0] == "/models":
                 reply = await self.models_text()
+            elif command[0] == "/staff":
+                reply, attachment = render._fit(await self.staff_text(project_id))
+                await self.transport.send(channel_id, reply, attachment=attachment)
+                return {"action": "command", "command": "/staff"}
             elif command[0] == "/secrets":
                 reply = await self.secrets_command(project_id, command[1:])
             elif command[0] == "/grants":
@@ -94,9 +102,23 @@ class GatewayService:
                 return {"action": "image_rejected"}
             if not text.strip():
                 text = t("gw.image_only")
-        return await self.kernel.receive(project_id, role=role, text=text, channel="discord", chat_id=channel_id,
-                                         user_id=user_id, external_event_id=f"msg:{message_id}",
-                                         **({"images": images} if images else {}))
+        supervisor = self.config.projects[project_id].supervisor_channel_id
+        # A reply to a PM-channel message is still conversation, never an unquoted answer.
+        match = not images and not text.lstrip().startswith("/") and (not quoted or channel_id == supervisor)
+        try:
+            result = await self.kernel.receive(project_id, role=role, text=text, channel="discord", chat_id=channel_id,
+                user_id=user_id, external_event_id=f"msg:{message_id}", **({"images": images} if images else {}),
+                **({"card_channel": supervisor, "reference_id": reference["message_id"] if quoted else None}
+                   if match else {}))
+        except StaleItem:
+            result = {"action": "use_card"}
+        if result.get("action") == "use_card":
+            await self.transport.send(channel_id, t("gw.use_card"))
+        elif result.get("missing") or result.get("unvisited"):
+            await self.transport.send(channel_id, t("gw.partial_reply"))
+        if result.get("action") == "submit" or result.get("missing") or result.get("unvisited"):
+            await self.sync_cards(project_id)
+        return result
 
     async def _item(self, project_id: str, item_id: str) -> tuple[dict | None, dict | None]:
         card = await self.kernel.card(project_id)
@@ -105,7 +127,7 @@ class GatewayService:
 
     async def _answer_pages(self, project, card, item):
         from assistant_kernel.core import credentials
-        if render.waits_for_external_receipt(item):
+        if dependency(item):
             return []
         questions = item["content"]["questions"]
         saved = set()
@@ -130,8 +152,9 @@ class GatewayService:
         card, item = await self._item(route[0], item_id)
         if item is None:
             return Reply(t("gw.stale"))
-        if render.waits_for_external_receipt(item) and (action == "revise" or action == "answer:0"):
-            return Reply(modal={"custom_id": f"coremodal:{item_id}:revise", "title": t("card.provide_receipt"),
+        # A pre-upgrade button can still submit a note, but never re-prompt for a technical run ID.
+        if dependency(item) and action in ("revise", "answer:0"):
+            return Reply(modal={"custom_id": f"coremodal:{item_id}:revise", "title": t("gw.dependency_note"),
                                 "fields": [{"id": "text", "required": True, "default": "", "paragraph": True,
                                             "label": t("gw.receipt_label"), "placeholder": t("gw.receipt_hint")}]})
         if action.startswith("answer:"):
@@ -158,7 +181,7 @@ class GatewayService:
         card, item = await self._item(project_id, item_id)
         if item is None:
             return Reply(t("gw.stale"))
-        if render.waits_for_external_receipt(item) and kind == "answer":
+        if kind == "answer" and render.waits_for_external_receipt(item):
             # Accept the form that was already open when the gateway was upgraded.
             return await self._act(project_id, item_id, "revise", {"text": values.get("receipt_run", "")},
                                    user_id, interaction_id)
@@ -177,6 +200,8 @@ class GatewayService:
             return Reply(t("gw.cannot", error=exc))
         if result.get("action") == "duplicate":
             return Reply(t("gw.answer_duplicate"))
+        if result.get("action") == "recheck":
+            return Reply(t("memory.recheck"))
         if result.get("unvisited"):
             unseen = set(result["unvisited"])
             next_page = next(i for i, group in enumerate(pages) if any(q["id"] in unseen for q in group))
@@ -218,7 +243,7 @@ class GatewayService:
             for card in cards:
                 try:
                     if card["status"] == "open":
-                        for item in card["items"]:
+                        for item in actionable(card):
                             if item["kind"] == "questions" and len(render.question_pages(item)) == 1:
                                 for page, spec in enumerate(await self._answer_pages(pid, card, item)):
                                     forms[item["item_id"], page] = spec
@@ -233,7 +258,7 @@ class GatewayService:
 
     async def _sync_card(self, channels, card: dict) -> None:
         display = {"messages": {}, "reminded": {}, **(card["display"] or {})}
-        current = {i["item_id"]: i for i in card["items"]} if card["status"] == "open" else {}
+        current = {i["item_id"]: i for i in actionable(card)} if card["status"] == "open" else {}
         enriched = {}
         for item_id, item in current.items():
             task = None
@@ -241,11 +266,14 @@ class GatewayService:
                 task = await self.kernel.get_task(item["target"]["id"])
             enriched[item_id] = card_details.with_recovered_design(
                 self.kernel.settings, card["project_id"], item, task)
+        parked = {i["item_id"] for i in card["items"] if dependency(i)} if card["status"] == "open" else set()
         changed = False
         for item_id, shown in list(display["messages"].items()):
             if item_id not in current:
                 try:
-                    await self.transport.edit(shown["channel_id"], shown["message_id"], await self.kernel.card_item_status(pid=card["project_id"], item_id=item_id))
+                    status = (t("card.background") if item_id in parked else
+                              await self.kernel.card_item_status(pid=card["project_id"], item_id=item_id))
+                    await self.transport.edit(shown["channel_id"], shown["message_id"], status)
                 except Exception as exc:
                     # Discord's 404 means the user already removed the message. Forget the
                     # stale display record so it cannot block later cards; retry other errors.
@@ -258,15 +286,13 @@ class GatewayService:
         for item_id, item in enriched.items():
             if item_id in display["messages"]:
                 shown = display['messages'][item_id]
-                needs_view = ((render.waits_for_external_receipt(item) and not shown.get('receipt_view')) or
-                              (render.contract_sha(item) and not shown.get('contract_view')) or
+                needs_view = ((render.contract_sha(item) and not shown.get('contract_view')) or
                               (render.design_sha(item) and not shown.get('design_view')) or
                               (item['kind'] == 'questions' and not shown.get('editable_answers')))
                 if (needs_view and
                         shown['channel_id'] == channels.supervisor_channel_id and hasattr(self.transport, 'refresh_card')):
                     await self.transport.refresh_card(shown['channel_id'], shown['message_id'], render.render_item(item))
                     shown['editable_answers'] = item['kind'] == 'questions'
-                    shown['receipt_view'] = render.waits_for_external_receipt(item)
                     shown['contract_view'] = bool(render.contract_sha(item))
                     shown['design_view'] = bool(render.design_sha(item))
                     changed = True
@@ -275,7 +301,6 @@ class GatewayService:
             message_id = await self.transport.send(channels.supervisor_channel_id, body["text"], body["buttons"],
                                                    body["attachment"])
             display["messages"][item_id] = {"channel_id": channels.supervisor_channel_id, "message_id": message_id,
-                                            "receipt_view": render.waits_for_external_receipt(item),
                                             "item": {"kind": item["kind"]}, "editable_answers": item["kind"] == "questions",
                                             "contract_view": bool(render.contract_sha(item)),
                                             "design_view": bool(render.design_sha(item))}
@@ -352,7 +377,7 @@ class GatewayService:
                 continue
             display = {"messages": {}, "reminded": {}, **(card["display"] or {})}
             changed = False
-            for item in card["items"]:
+            for item in actionable(card):
                 shown = display["messages"].get(item["item_id"])
                 level = display["reminded"].get(item["item_id"], 0)
                 age = now - datetime.fromisoformat(item["created_at"])
@@ -481,26 +506,55 @@ class GatewayService:
             return t("cmd.job_missing_service", job=job_id)
         return t("cmd.job_paused", job=job_id) if action == "pause" else t("cmd.job_resumed", job=job_id)
 
+    async def staff_text(self, project_id: str) -> str:
+        """An on-demand display, never an authorization or a second employee directory."""
+        entries = await self.kernel.staff_directory(project_id)
+        checked = datetime.now(timezone.utc).isoformat(timespec="minutes")
+        lines = [t("staff.checked", time=checked)]
+        for row in entries:
+            verified = row.get("verified_skills") or []
+            briefs = row.get("skill_briefs") or {}
+            lines.append(t("staff.entry", role=row["role_id"].replace("_"," "),
+                           version=row["revision"], count=row["open_assignments"],
+                           duties=row.get("duties") or t("staff.unknown"),
+                           skills=", ".join(briefs.get(v) or v for v in verified) or t("staff.unverified")))
+            if row.get("pending_skills"):
+                lines.append(t("staff.pending"))
+        if not entries:
+            lines.append(t("staff.unavailable"))
+        return "\n".join(lines)
+
     async def status_text(self, channel_id: str) -> str:
         route = self.config.route(channel_id)
         if route is None:
             return t("cmd.no_project")
-        task = await self.kernel.active_task(route[0])
+        task = await self.kernel.active_task(route[0], check_cursor=True)
         card = await self.kernel.card(route[0])
-        pending = len((card or {}).get("items", []))
+        pending = len(actionable(card))
         if task is None:
             return t("cmd.status_idle", project=route[0], pending=pending)
-        return t("cmd.status", project=route[0], goal=task["goal"][:200], state=task["state"],
-                 stage=render.stage_name(task["stage"]), turns=task["turn_count"], pending=pending)
+        item = task_item(card, task["task_id"])
+        waiting = dependency(item)
+        state = t("cmd.background") if waiting else task["state"]
+        if task.get("cursor_missing") and not item:
+            state = t("cmd.needs_check")
+        status = t("cmd.status", project=route[0], goal=task["goal"][:200], state=state,
+                   stage=render.stage_name(task["stage"]), turns=task["turn_count"], pending=pending)
+        if task.get("cursor_missing") and not item:
+            status += "\n" + t("cmd.cursor_gap", stage=render.stage_name(task["stage"]),
+                               time=task["updated_at"].isoformat(timespec="minutes"))
+        elif waiting:
+            status += "\n" + render.render_item(item)["text"][:900] + "\n" + t("cmd.background_help")
+        return status
 
     async def pending_text(self, channel_id: str) -> str:
         route = self.config.route(channel_id)
         card = await self.kernel.card(route[0]) if route else None
         project_id = route[0] if route else None
-        if not card or not card["items"]:
+        if not actionable(card):
             return t("cmd.no_pending")
         lines = []
-        for item in card["items"]:
+        for item in actionable(card):
             shown = (card["display"] or {}).get("messages", {}).get(item["item_id"])
             link = self.transport.link(shown["channel_id"], shown["message_id"]) if shown \
                 else t("cmd.sending")

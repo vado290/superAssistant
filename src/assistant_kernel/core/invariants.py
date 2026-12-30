@@ -5,6 +5,16 @@ from assistant_kernel.core import rules
 from assistant_kernel.core.db import all_rows
 
 
+# Only absence, not a wrong or multiple cursor. A parked or undelivered item still counts.
+NO_CURSOR = """NOT EXISTS (
+    SELECT 1 FROM core.runs r WHERE r.task_id=t.task_id
+    AND r.status IN ('queued','running','reconciling') AND r.purpose <> 'review_input')
+    AND NOT EXISTS (
+    SELECT 1 FROM core.interactions i, jsonb_array_elements(i.items) AS item
+    WHERE i.project_id=t.project_id AND i.status='open'
+    AND item->'target'->>'kind'='task' AND item->'target'->>'id'=t.task_id::text)"""
+
+
 async def violations(c) -> list[str]:
     """Return human-readable violations; an empty list means the database is consistent."""
     problems: list[str] = []

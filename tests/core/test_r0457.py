@@ -41,7 +41,9 @@ async def test_the_inference_reaches_card_pm_and_ledger(kernel, sim, dispatcher,
     item = await sim.item("p1", task_id)
     assert item["content"]["inferred_intent"] == [GUESS]
     shown = render.render_item(item)["text"]
-    assert "My inference (not confirmed by you" in shown and "月底对账来得及" in shown and "basis: 回合 1" in shown
+    assert "assumptions" in shown and "月底对账来得及" not in shown
+    detail = render.instruction_detail(item)
+    assert "My inference (not confirmed by you" in detail and "月底对账来得及" in detail and "basis: 回合 1" in detail
 
     await kernel.act("p1", item["item_id"], "execute")
     fake_harness.script("pm", {"outcome": "completed", "summary": "需求初稿", "questions": [],
@@ -66,7 +68,7 @@ async def test_a_revised_card_shows_supervisor_its_earlier_inference(kernel, sim
     fake_harness.script("supervisor", propose(message="改好了"))
     await settle(dispatcher)
     prompt = fake_harness.calls[-1].prompt
-    assert "Your last inference (the user saw it and asked for a change)" in prompt and "不是对账，是给店长看" in prompt
+    assert "Your last inference (the user requested a change" in prompt and "不是对账，是给店长看" in prompt
 
 
 async def test_supervisor_knows_time_user_and_the_project_situation(kernel, sim, dispatcher, fake_harness,

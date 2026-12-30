@@ -7,6 +7,7 @@ from assistant_kernel.core.dispatch import Dispatcher
 from assistant_kernel.core.executors import build_executors
 
 from .test_dispatch import settle
+from .test_stage_roles import formal_stage_context  # noqa: F401
 
 
 @pytest.fixture
@@ -63,6 +64,7 @@ async def test_consultation_reply_does_not_touch_the_task(kernel, sim, dispatche
     await settle(dispatcher)
     consult_prompt = fake_harness.calls[-1].prompt
     assert "现在卡在哪一步？" in consult_prompt and "[next_step]" in consult_prompt
+    assert '## Previous result rejected by Kernel' not in consult_prompt
     assert (await sim.outbound("p1"))[-1]["body"]["text"] == "在等你确认需求分析的指令。"
     assert (await sim.task(task_id))["state_revision"] == before["state_revision"]
 
@@ -107,6 +109,242 @@ async def test_invalid_supervisor_output_is_retried(kernel, sim, dispatcher, fak
     fake_harness.script("supervisor", {"decision": "jump_to_build"}, propose("requirements"))
     await settle(dispatcher)
     assert (await sim.item("p1", task_id))["kind"] == "next_step"
+    first, retry = fake_harness.calls[-2:]
+    heading = '## Previous result rejected by Kernel'
+    assert heading not in first.prompt and heading in retry.prompt
+    assert 'unsupported Supervisor decision' in retry.prompt and 'jump_to_build' in retry.prompt
+    a, b = [call.prompt_cache['prompt_cache'] for call in (first, retry)]
+    assert a['stable_prefix_match'] and b['stable_prefix_match']
+    assert a['stable_prefix_sha256'] == b['stable_prefix_sha256']
+    assert a['stable_prefix_chars'] == b['stable_prefix_chars']
+    assert 'On the first blocked staff_result evaluation' in first.prompt[:a['stable_prefix_chars']]
+    assert retry.prompt.index(heading) >= b['stable_prefix_chars']
+    assert await kernel.claim('no-extra-turn') is None
+    await sim.assert_consistent()
+
+
+async def test_diagnostic_only_for_nonempty_invalid_evaluation_retries(kernel, sim, dispatcher, fake_harness):
+    import json
+
+    from assistant_kernel.core.dispatch import ExecutionContext
+    from assistant_kernel.core.executors.supervisor import execute_supervisor
+
+    await kernel.receive('p1', role='pm', text='Plan the report')
+    first = await kernel.claim('fixture-worker', run_types=('supervisor',))
+    assert first['max_attempts'] == 3
+    await kernel.fail(first, {'type': 'invalid_result', 'message': '  '})
+    second = await kernel.claim('fixture-worker', run_types=('supervisor',))
+    fake_harness.script('supervisor', propose('requirements'))
+    await execute_supervisor(second, ExecutionContext(kernel, {'settings': kernel.settings, 'harness': fake_harness}))
+    heading = '## Previous result rejected by Kernel'
+    assert heading not in fake_harness.calls[-1].prompt
+    reason = 'a"\n' + 'b' * 400
+    await kernel.fail(second, {'type': 'invalid_result', 'message': reason})
+    fake_harness.script('supervisor', propose('requirements'))
+    await settle(dispatcher)
+    call = fake_harness.calls[-1]
+    assert call.prompt.index(heading) >= call.prompt_cache['prompt_cache']['stable_prefix_chars']
+    assert json.dumps(reason[:400]) in call.prompt and 'b' * 400 not in call.prompt
+    assert 'without repeating the rejected result or changing authority' in call.prompt
+    assert await kernel.claim('no-extra-turn') is None
+    await sim.assert_consistent()
+
+
+async def test_lease_retry_has_no_validation_diagnostic(kernel, sim, dispatcher, fake_harness):
+    tid = (await kernel.receive('p1', role='pm', text='Plan the report'))['task_id']
+    first = await kernel.claim('fixture-worker', run_types=('supervisor',))
+    await kernel.fail(first, {'type': 'lease_expired', 'message': 'fixture lease expired'}, retryable=True)
+    fake_harness.script('supervisor', propose('requirements'))
+    await settle(dispatcher)
+    assert (await sim.item('p1', tid))['kind'] == 'next_step'
+    assert '## Previous result rejected by Kernel' not in fake_harness.calls[-1].prompt
+    await sim.assert_consistent()
+
+
+OWNER_OPTIONS = ['延期该项', '调整验收', '等待外部任务']
+EDIT = '将“数量”改为“库存件数”。'
+
+
+@pytest.mark.parametrize('disposition', [
+    'wait', 'owner_choice', 'withdrawn_scope', 'changed_reviewer', 'ordinary_gap',
+    'external_source', 'edit_only', 'already_decided', 'missing_capability', 'no_producer',
+    'capability_with_edit', 'producer_with_edit', 'ambiguous', 'revoked_after', 'changed_after',
+])
+async def test_blocked_review_keeps_originating_revision(kernel, sim, formal_stage_context, fake_harness, project_files, disposition):
+    from assistant_kernel.core import cards, design_checks
+    from assistant_kernel.core.executors.supervisor import execute_supervisor
+    from assistant_kernel.core.gateway.render import render_item
+    from .test_design_checks import design_ready, staff_call, submit
+    from .test_review_proof import demo_probe, grant_for, response
+    ctx = formal_stage_context
+    ctx.services['harness'] = fake_harness
+    tid = await design_ready(ctx, sim)
+    scope = await grant_for(kernel, tid)
+    fake_harness.preflight_review = demo_probe
+    wait = dict(decision='wait_for_receipt', receipt_kind='internal', condition='Owner has receipt R pending')
+    sim.script('supervisor:evaluate', wait)
+    await sim.step()
+    old = await sim.item('p1', tid)
+    # The task ledger abbreviates card revisions to 300 characters. The decisive clause is after that.
+    note = 'Review the updated evidence. ' + ('Approved fixture context. ' * 16) + 'Keep the manual option in scope.'
+    gap = {
+        'missing_capability': '维护方确认原系统没有交接时间接口。',
+        'no_producer': '数据持有人确认授权内无人能出具交接凭证。',
+        'capability_with_edit': '维护方确认原系统没有交接时间接口。',
+        'producer_with_edit': '数据持有人确认授权内无人能出具交接凭证。',
+        'ordinary_gap': '目前未见凭证，先核对授权内的来源。',
+        'external_source': '外部维护方已接受任务，等待交接凭证。',
+        'edit_only': '内部负责人可补证。',
+        'already_decided': '已有批准的延期安排，待维护方提供凭证。',
+        'ambiguous': '数据持有人确认授权内无人能出具交接凭证。',
+        'revoked_after': '维护方确认原系统没有交接时间接口。',
+        'changed_after': '维护方确认原系统没有交接时间接口。',
+    }.get(disposition)
+    edit = EDIT if gap and disposition not in ('missing_capability', 'no_producer', 'ordinary_gap',
+                                               'external_source', 'already_decided') else ''
+    if gap:
+        note = 'PRIVATE_FIXTURE ' + '内部核查材料。' * 50 + gap + edit
+        if disposition == 'already_decided':
+            note += '负责人已批准延期，按原安排执行。'
+    await kernel.act('p1', old['item_id'], 'revise', {'text': note})
+    run = await staff_call(kernel, sim)
+    outcome = response(run)
+    if gap:
+        outcome['summary'] = outcome['design_review']['finding'] = gap
+        outcome['feasibility']['items'][0]['evidence'] = gap
+    outcome['design_review']['verdict'] = outcome['feasibility']['verdict'] = 'blocked'
+    for item in outcome['feasibility']['items']:
+        item['verdict'] = 'blocked'
+    await submit(ctx, run, outcome)
+    assert note not in fake_harness.calls[-1].prompt  # never send the private revision to the reviewer
+    follow = await kernel.claim('fixture-supervisor', run_types=('supervisor',))
+    assert follow['input']['reason'] == 'staff_result'
+    assert follow['input']['consulted_role']['design_check']['state'] == 'blocked'
+    if disposition == 'withdrawn_scope':
+        scope.unlink()  # private grant in this test's temporary directory
+    elif disposition == 'changed_reviewer':
+        async with kernel.db.tx() as c:
+            await c.execute("UPDATE core.pilot_roles SET config_sha256=%s WHERE project_id='p1' AND role_id='review'", ('c' * 64,))
+    question = dict(decision='ask_user', questions=[{'id': 'scope', 'text': 'Keep the manual option only?'}])
+    waiting = disposition != 'owner_choice'
+    decision = wait if waiting else question
+    if disposition == 'external_source':
+        decision = dict(decision='wait_for_receipt', receipt_kind='external', condition=gap)
+    elif disposition == 'edit_only':
+        decision = dict(propose('design', '更新列名。' + edit), revision_edit=edit)
+    elif disposition == 'already_decided':
+        decision = dict(wait, condition=gap)
+    elif disposition == 'ordinary_gap':
+        decision = dict(wait, condition='PM 核对授权来源，收到凭证后恢复。')
+    elif gap:
+        waiting = False
+        question = dict(id='scope', required=True, single_choice=True, options=OWNER_OPTIONS,
+                        text='invoice.valid ' + gap + '无法验收。请选择 1 延期该项，2 调整验收，3 等待外部任务。' + edit)
+        decision = dict(decision='ask_user', questions=[question],
+                        message='建议延期，待凭证可用时恢复。调整验收须重新确认，缺替代标准时不可行。'
+                                '等待外部任务须有维护方承接并交付凭证，无来源时不可行。')
+    fake_harness.script('supervisor', decision)
+    answer = await execute_supervisor(follow, ctx)
+    prompt = fake_harness.calls[-1].prompt
+    assert 'Earlier card revision that requested this review' in prompt and note in prompt
+    assert 'assistant-goal-supervisor (6.26.0)' in prompt
+    assert 'On the first blocked staff_result evaluation' in prompt
+    assert 'Number these options in questions[].text' in prompt
+    assert 'Defer this item' in prompt and 'Change acceptance' in prompt and 'Wait for an external task' in prompt
+    stale = disposition in ('withdrawn_scope', 'changed_reviewer')
+    assert ('This review is historical only' in prompt) == stale
+    assert ('A blocked verdict prevents build' in prompt) != stale
+    before = await kernel.get_task(tid)
+    check = before['documents']['design_check']
+    async with kernel.db.tx() as c:
+        _, _, _, source = await design_checks.routing_context(c, kernel.settings, before, check)
+    assert source['note'] == note
+    await kernel.complete(follow, answer)
+    current = await sim.item('p1', tid)
+    if gap and disposition in ('edit_only', 'external_source'):
+        if disposition == 'edit_only':
+            assert current['content']['target_stage'] == 'design' and edit in current['content']['instruction']
+        else:
+            assert cards.waits_for_external_receipt(current) and gap in render_item(current)['text']
+        assert 'PRIVATE_FIXTURE' not in str(current)
+        assert not (await kernel.get_task(tid))['approvals'].get('design')
+        assert await kernel.claim('no-extra-turn', pilot_worker=True) is None
+        await sim.assert_consistent()
+        return
+    assert current['item_id'] != old['item_id'] and current['kind'] == 'questions'
+    assert bool(cards.internal_wait(current)) == waiting
+    assert note not in str(current['content'])
+    assert 'design' not in (await kernel.get_task(tid))['approvals']
+    assert await kernel.claim('no-extra-turn') is None
+    await sim.assert_consistent()
+    if gap and not waiting:
+        assert current['content']['questions'] == [question]
+        rendered = render_item(current)['text']
+        assert ' / '.join(OWNER_OPTIONS) in rendered and gap in rendered
+        assert 'PRIVATE_FIXTURE' not in str(current)
+        assert (EDIT in rendered) == bool(edit)
+        if edit:
+            assert note.index(edit) > 300
+        for invalid in ('', ' / '.join(OWNER_OPTIONS)):
+            with pytest.raises(ValueError):
+                await kernel.act('p1', current['item_id'], 'submit', {'answers': {'scope': invalid}})
+        assert (await sim.item('p1', tid))['item_id'] == current['item_id']
+        if disposition == 'revoked_after':
+            scope.unlink()
+        elif disposition == 'changed_after':
+            async with kernel.db.tx() as c:
+                await c.execute("UPDATE core.pilot_roles SET config_sha256=%s WHERE project_id='p1' AND role_id='review'",
+                                ('c' * 64,))
+        choice = {'producer_with_edit': OWNER_OPTIONS[1], 'missing_capability': OWNER_OPTIONS[2],
+                  'capability_with_edit': OWNER_OPTIONS[2], 'ambiguous': '延期该项，同时调整验收'}.get(
+                      disposition, OWNER_OPTIONS[0])
+        await kernel.act('p1', current['item_id'], 'submit', {'answers': {'scope': choice}})
+        resumed = await kernel.claim('resume-original-task', run_types=('supervisor',))
+        assert str(resumed['task_id']) == str(tid) and resumed['input']['reason'] == 'answers'
+        if disposition == 'ambiguous':
+            followup = dict(decision='ask_user', questions=[dict(question, text='只能选一项。' + question['text'])])
+        elif disposition in ('revoked_after', 'changed_after'):
+            followup = dict(wait, condition='PM 重新核实授权及版本后恢复。' + edit)
+        elif choice == OWNER_OPTIONS[2] and not edit:
+            followup = dict(wait, condition='PM 核实外部任务来源，取得承接证明后恢复。')
+        elif choice == OWNER_OPTIONS[2]:
+            followup = propose('design', edit + '等待外部任务，PM 核实承接方及凭证。', message='等待外部核实。' + edit)
+        else:
+            followup = propose('requirements', choice + '须重新确认。' + edit, message='请确认调整范围。' + edit)
+        fake_harness.script('supervisor', followup)
+        result = await execute_supervisor(resumed, ctx)
+        prompt = fake_harness.calls[-1].prompt
+        assert question['text'] + ': ' + choice in prompt
+        assert 'On answers, recheck current authority, versions and evidence.' in prompt
+        await kernel.complete(resumed, result)
+        card = await sim.item('p1', tid)
+        assert 'PRIVATE_FIXTURE' not in str(card)
+        assert (EDIT in render_item(card)['text']) == bool(edit)
+        if disposition == 'ambiguous':
+            assert len(card['content']['questions']) == 1 and card['content']['questions'][0]['id'] == 'scope'
+        elif 'target_stage' in followup:
+            assert card['content']['target_stage'] == followup['target_stage']
+            assert choice in card['content']['instruction']
+            assert (EDIT in card['content']['instruction']) == bool(edit)
+        else:
+            assert cards.internal_wait(card)
+        after = await kernel.get_task(tid)
+        assert after['documents']['solution_design'] == before['documents']['solution_design']
+        assert after['approvals'] == before['approvals'] and not after['approvals'].get('design')
+        async with kernel.db.tx() as c:
+            assert await design_checks.build_blocked(c, kernel.settings, after)
+            _, _, live, source = await design_checks.routing_context(c, kernel.settings, after, check)
+            assert source['note'] == note
+            assert live == (disposition not in ('revoked_after', 'changed_after'))
+        assert await kernel.claim('no-extra-turn', pilot_worker=True) is None
+        await sim.assert_consistent()
+        return
+    if waiting:
+        await kernel.act('p1', current['item_id'], 'revise', {'text': 'Receipt R arrived'})
+    else:
+        await kernel.act('p1', current['item_id'], 'submit', {'answers': {'scope': 'Yes'}})
+    resumed = await kernel.claim('resume-original-task', run_types=('supervisor',))
+    assert str(resumed['task_id']) == str(tid) and resumed['input']['reason'] == ('dependency_update' if waiting else 'answers')
 
 
 async def test_consult_reads_current_sealed_scripts_without_dispatching_work(

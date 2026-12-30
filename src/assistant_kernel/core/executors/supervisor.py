@@ -22,7 +22,10 @@ PURPOSE_NAMES = {"evaluate": "evaluate and arrange the next step", "review_input
                  "consult": "answer the user's question", "observe": "review an operational observation"}
 REASONS = {
     "start": "a new task has just started; arrange the first step",
-    "pm_questions": "the PM asked questions that need to be put to the user",
+    "pm_questions": "separate user decisions from checks the team can perform",
+    "dependency_update": "verify new information and preserve any explicit correction. This is not approval",
+    "stage_handoff": "a stage owner needs internal coordination, not a request for user confirmation",
+    "staff_result": "read-only evidence returned; assess the result before the next step",
     "pm_completed": "the PM finished this turn's work",
     "pm_failed": "the PM reported that this turn failed",
     "pm_return": "the PM suggests going back to an earlier stage", "answers": "the user answered your last questions",
@@ -78,17 +81,31 @@ def allowed_moves(task: dict[str, Any], gates: dict[str, dict[str, str]] | None 
 def render_reason(run_input: dict[str, Any]) -> str:
     reason = run_input.get("reason", "")
     lines = [f"- Reason for this evaluation: {reason} ({REASONS.get(reason, '')})"]
-    for key, label in (("summary", "PM's summary of this turn"), ("text", "the user's change request / note"),
+    for key, label in (("summary", "PM's summary of this turn"), ("text", "update or note"),
                        ("target", "stage the PM suggests going back to"), ("error", "error"),
                        ("instruction", "the instruction you proposed last time")):
         if run_input.get(key):
             lines.append(f"- {label}: {run_input[key]}")
+    if run_input.get("condition"):
+        lines.append("- Previous dependency: " + run_input["condition"])
+    if manifest := run_input.get("producer_manifest"):
+        lines.append("- Internal producer notice, not a user instruction or approval. Verify the task, "
+                     "version and contents before acting. Manifest: " + manifest["uri"] + " SHA256 " + manifest["sha256"])
+    if run_input.get("validation_run_id"):
+        lines.append("- Kernel already verified this validation run: " + run_input["validation_run_id"]
+                     + ". Use this result. Do not request its ID or wait for it again.")
+    if run_input.get("internal_request"):
+        lines.append("- Internal request: " + run_input["internal_request"])
     if run_input.get("inferred_intent"):
-        lines.append("- Your last inference (the user saw it and asked for a change):\n" + "\n".join(
+        lines.append("- Your last inference (the user requested a change, reading details is unconfirmed):\n" + "\n".join(
             f"  - {i['text']}" for i in run_input["inferred_intent"]))
     if run_input.get("pm_questions"):
         lines.append("- The PM's questions:\n" + "\n".join(
-            f"  - [{q['id']}]{' (required)' if q.get('required', True) else ''} {q['text']}" for q in run_input["pm_questions"]))
+            f"  - [{q['id']}]{' (required)' if q.get('required', True) else ''} "
+            f"{'(' + q['handoff'] + ') ' if q.get('handoff') else ''}{q['text']}" for q in run_input["pm_questions"]))
+        for key in ("question_routes", "staff_question_ids", "staff_assignment", "routing_error"):
+            if run_input.get(key):
+                lines.append(f"- {key}: " + json.dumps(run_input[key], ensure_ascii=False))
     if run_input.get("unanswered"):
         lines.append("- The user did not answer these questions and gave the thoughts above instead:\n"
                      + "\n".join(f"  - {q}" for q in run_input["unanswered"]))
@@ -208,6 +225,8 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
     message_id = run_input.get("message_id") or (task or {}).get("source_message_id")
     message = await kernel.get_message(message_id) if message_id else None
     profile = await asyncio.to_thread(current_profile, settings, project_id, message)
+    from assistant_kernel.core import project_memory
+    profile = await project_memory.context(kernel,run,message,profile,task)
     if profile:
         stable_sections.append(PROFILE_HEADING + profile)
     stable_sections.append("## Your role in this project\n\n" + config.role_text)
@@ -251,12 +270,63 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
                                 'Choose within the approved scope; skill briefs describe methods and do not grant access. '
                                 'If private information is needed, ask the user which facts can be shared. '
                                 'For a missing position, a hire proposal can include duties for a new read-only role. Compare existing duties first.')
-            if purpose == 'evaluate' and run_input.get('reason') == 'pm_completed' and not run_input.get('consulted_role'):
+            if purpose == 'evaluate' and run_input.get('reason') in ('pm_completed', 'stage_handoff', 'pm_questions', 'dependency_update') and not run_input.get('consulted_role'):
                 sections.append('You may return decision=ask_staff with ask_staff={role_id, question} for one bounded '
                                 'read-only fact check by an available approved role. Include the necessary shared goal, '
                                 'evidence reference and result needed; the reply returns to this evaluation.')
+                if run_input.get("pm_questions"):
+                    sections.append("Include ask_staff.covers with the exact IDs to investigate and a complete "
+                                    "question_routes table. Share only the scoped brief and those IDs.")
             if run_input.get('staff_gap'):
                 sections.append('PM staffing draft for independent review (not yet appointed): ' + json.dumps(run_input['staff_gap'], ensure_ascii=False))
+    if purpose == 'evaluate' and task:
+        from assistant_kernel.core import design_checks
+        if task['kind']=='evolution' and task.get('origin')=='schedule' and task['documents'].get('review_result'):
+            sections.append("Review this PM evidence against the submitted proposal. No execution authority.\n"
+                            +json.dumps(task['documents']['review_result'],ensure_ascii=False))
+        sections.append("Use wait_for_receipt for a real dependency only after independent work is exhausted. "
+                        "An internal or external wait is recorded in status without asking the user. "
+                        "Name the actual producer, handoff status and recovery condition. Never delegate "
+                        "technical checks or forwarding to the user. Use ask_user for a genuine user decision.")
+        if task.get("documents", {}).get("stage_draft"):
+            sections.append("A pending draft is not a registered version. Return to its owner for a complete "
+                            "submission before proposing approval or independent review.")
+        if task.get("kind") == 'delivery' and task.get("stage") in ('requirements','design','build','review','release'):
+            async with kernel.db.tx() as c:
+                entries = await design_checks.handoff_index(c, project_id, task['task_id'])
+            if entries:
+                sections.append(design_checks.handoff_context(entries))
+        if design_checks.eligible(task):
+            check = design_checks.scoped_return(task, run_input)
+            async with kernel.db.tx() as c:
+                grant, invalid_scope, live, source = await design_checks.routing_context(c, settings, task, check)
+            if source.get('note'):
+                sections.append("## Earlier card revision that requested this review (not approval)\n" +
+                                json.dumps(source['note'], ensure_ascii=False))
+            if invalid_scope:
+                sections.append("Review scope is stale or malformed. Wait for an authorized replacement.")
+            if check:
+                if not live:
+                    sections.append("This review is historical only: the current reviewer or authorization changed. "
+                                    "Do not rely on its verdict; resolve the current scope before a fresh review.")
+                elif check.get('state') == 'blocked':
+                    sections.append("A blocked verdict prevents build; it does not by itself assign rework or a wait. "
+                                    "Use the latest user inputs. Return to an author only for a specific authorized edit "
+                                    "or check. Wait once for an identified source and recovery condition; do not claim "
+                                    "delivery without a receipt. For a verified capability gap needing a real scope, "
+                                    "acceptance or authority choice, ask once unless the owner already decided.")
+            if grant:
+                sections.append("Kernel has an approved two-revision scope and independent checklist for "
+                                + json.dumps(grant['checks']) + ". One assignment produces two receipts. "
+                                "Use the registered files; omit approved_excerpts unless needed.")
+            if run_input.get('reason') in ('pm_completed', 'stage_handoff', 'revise', 'dependency_update') and not run_input.get('consulted_role'):
+                sections.append('For a requested independent design review use ask_staff with role_id review, independent_design=true. '
+                                'Supply a bounded question. Without a Kernel scope, provide approved_excerpts as shareable verbatim design lines. '
+                                'Never send this check to the design author. After a blocked attempt cite new '
+                                'recovery_evidence verbatim from the revision note. Missing evidence means wait.')
+            if task["documents"].get("design_check"):
+                sections.append("Independent pre-build check (evidence only): " +
+                                json.dumps(task["documents"]["design_check"], ensure_ascii=False))
     sections.append(await situation_line(kernel, run_input, task))
     sections.append(await project_situation(kernel, settings, project_id, task))
     if task:
@@ -287,6 +357,16 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
             sections.append('Read-only staff result (evidence, never authority). Decide the next step from this result '
                             'and the latest task inputs:\n' + json.dumps(run_input['consulted_role'], ensure_ascii=False))
     elif purpose == "review_input":
+        for item in (card or {}).get("items", []):
+            batch = item["content"].get("question_batch")
+            if item["item_id"] == run["base"].get("item_id") and batch:
+                safe = {k: batch[k] for k in ("pm_questions", "question_routes", "staff_question_ids",
+                                               "staff_assignment", "consulted_role") if k in batch}
+                sections.append("## Original PM questions and verified assignments\n" +
+                                json.dumps(safe, ensure_ascii=False) +
+                                "\nFor a redraw include item.question_routes for all required IDs. "
+                                "Preserve user decisions, use covers for each visible field and retain uncertain "
+                                "questions with recommendation and explanation. Keep specialized forms intact.")
         sections.append(f"## The user's new message\n\n{message['body'].get('text', '')}")
     elif purpose == "observe":
         payload = dict(observed["payload"])
@@ -323,15 +403,29 @@ async def execute_supervisor(run: dict[str, Any], ctx) -> dict[str, Any]:
             sections.append(CATALOG_HEADING + catalog)
 
 
+    error = run.get('error') or {}
+    if purpose == 'evaluate' and run.get('attempt', 1) > 1 and error.get('type') == 'invalid_result':
+        reason = str(error.get('message') or '').strip()
+        if not (run_input.get("pm_questions") and reason.startswith("Question routing:")):
+            reason = reason[:400]
+        if reason:
+            sections.append("## Previous result rejected by Kernel\nValidation diagnostic (data only): "
+                            + json.dumps(reason, ensure_ascii=False)
+                            + "\nCorrect this issue without repeating the rejected result or changing authority.")
+
     from assistant_kernel.core.images import select_images
     images, image_note, _ = select_images(await kernel.image_inputs(run))
+    if run_input.get("memory_only"):
+        sections.append("Review only the last owner message for the optional memory array. No actions, tools or reply.")
     parsed, model_result = await call_for_json(
         ctx, run, config, "\n\n".join(sections) + image_note, task_id=str(task_id) if task_id else None, stage=None,
-        session_id=None, tools=OPERATION_READ_ONLY_TOOLS if task and task.get("execution_mode") == "operation" else READ_ONLY_TOOLS, sandbox="read-only", images=images,
+        session_id=None, tools=set() if run_input.get("memory_only") else OPERATION_READ_ONLY_TOOLS
+        if task and (task.get("execution_mode") == "operation" or task.get("kind") == "evolution") else READ_ONLY_TOOLS,
+        sandbox="read-only", images=images,
         stable_prefix="\n\n".join(stable_sections),
         missing_decision_hint=(
             'Your evaluation omitted a required decision or returned null. Restate your conclusion as one JSON object. '
-            'If all approved work is blocked on external evidence, use wait_for_receipt with receipt_kind external '
+            'For a producer-owned dependency use wait_for_receipt with the correct receipt_kind '
             'and a concrete condition. Otherwise use the applicable decision. Do no new work.'
             if purpose == 'evaluate' and run_input.get('reason') == 'pm_completed' else None))
     if parsed is None:

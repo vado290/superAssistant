@@ -1,5 +1,17 @@
 schema_version: project-map.v1
 entries:
+- path: src/assistant_kernel/prompts/core/scheduled-review.md
+  kind: other
+  purpose: Evidence fields for unattended read-only reviews.
+- path: src/assistant_kernel/core/project_memory.py
+  kind: module
+  purpose: Owner conversation evidence, scoped corrections and authorized read-only follow-up.
+- path: src/assistant_kernel/prompts/core/project-memory.md
+  kind: other
+  purpose: Optional owner-memory output contract for PM and Supervisor turns.
+- path: tests/core/test_project_memory.py
+  kind: test
+  purpose: Project memory boundaries, delayed sync, read-only review and due work.
 - path: tests/core/test_operations.py
   kind: test
   purpose: Daily operation report, scoped build, release and waiting-message scenarios
@@ -456,6 +468,9 @@ entries:
 - path: src/assistant_kernel/core/role_versions.py
   kind: module
   purpose: Preserve and load approved role configuration snapshots independently of pending edits.
+- path: src/assistant_kernel/core/design_checks.py
+  kind: module
+  purpose: Check the exact author, independent session and revision of a requested pre-build design review.
 - path: src/assistant_kernel/core/stage_roles.py
   kind: module
   purpose: Bind formal stage assignments and validate their receipts against approved evidence.

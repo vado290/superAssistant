@@ -2,12 +2,13 @@
 name: assistant-evolution-review
 description: On-demand review (the evolution task method, requested by the user or an explicitly enabled schedule) — check the effect of the last improvements, find problems and their root causes in the run records and change stream, and propose improvements with expected effects and ways to measure them, closing the loop "improve → record → review".
 metadata:
-  version: "2.8.0"
+  version: "2.9.0"
   load: {roles: [pm], stages: [evolution]}
   io:
     reads: [digest, change_stream, user_profile, map, charter, skills, template_updates]
     writes: [improvement_proposal]
   changelog:
+    - "2.9.0 2026-12-30 Group pending changes and separate routine reviews from owner decisions."
     - "2.8.0 2026-11-22 Propose targeted local charter and role revisions when project direction or practice changes."
     - "2.7.0 2026-11-18 Align bounded operation, evidence and final release boundaries"
     - "2.6.0 2026-11-17 Align model routing and stable-prefix method with actual runtime boundaries"
@@ -21,6 +22,8 @@ metadata:
 ---
 
 # On-demand review
+
+Group pending strategy corrections by topic and scope. Collapse duplicates, show conflicts and preserve the approved baseline. Cite checked evidence, counterexamples and missing coverage. A verified no-change review needs no confirmation. Preserve requested reports. Do not implement or publish proposals.
 
 ## Purpose
 Make the project better the more it is used, with every improvement traceable: what changed last time, why, whether it

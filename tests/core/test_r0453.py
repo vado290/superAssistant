@@ -15,7 +15,8 @@ SRC = Path(__file__).parents[2] / "src" / "assistant_kernel"
 TEMPLATE = SRC / "core" / "project_template" / "agents"
 # Who reads each core prompt: triage runs with the PM config (executors/triage.py), consult with the Supervisor's;
 # routing is read by both, so it is checked against the narrower Supervisor set.
-PROMPT_ROLES = {"employee-handbook": "supervisor", "pm-": "pm", "git-delivery": "pm", "runtime-manifest": "pm",
+PROMPT_ROLES = {"project-memory":"supervisor", "scheduled-review":"pm",
+                "employee-handbook": "supervisor", "pm-": "pm", "git-delivery": "pm", "runtime-manifest": "pm",
                 "supervisor-": "supervisor", "triage": "pm", "routing": "supervisor", "chief-of-staff": "supervisor"}
 
 
@@ -69,6 +70,8 @@ def test_every_tool_a_skill_or_prompt_names_is_usable_by_its_readers():
             problems += [f"{path.parent.name} ({role}): {t}" for t in sorted(missing)]
     for path in sorted((SRC / "prompts" / "core").glob("*.md")):
         role = next(r for prefix, r in PROMPT_ROLES.items() if path.stem.startswith(prefix))
+        if path.stem == "project-memory":
+            assert named_tools(path.read_text("utf-8")) <= roles["pm"]
         problems += [f"{path.name} ({role}): {t}" for t in sorted(named_tools(path.read_text("utf-8")) - roles[role])]
     # The on-demand skill list is shown only to a PM working in a code worktree (skills.Selection.render).
     problems += [f"skills.py (pm): {t}" for t in sorted(named_tools((SRC / "core" / "skills.py").read_text("utf-8"))

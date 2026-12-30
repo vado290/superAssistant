@@ -2,9 +2,13 @@
 name: assistant-task-continuity
 description: The fixed sections and numbering rules of every artifact (charter, requirements, industry brief, design, implementation report, review report, improvement proposal); the PM writes and the Supervisor reads artifacts by them.
 metadata:
-  version: "2.20.4"
+  version: "2.24.0"
   load: {roles: [pm, supervisor]}
   changelog:
+    - "2.24.0 2026-12-30 Check owner commitments before finishing."
+    - "2.23.1 2026-12-26 Record a team handoff and deliver its checksum list last"
+    - "2.23.0 2026-12-25 Trace shared upgrades end to end and preserve evidence ownership across turns."
+    - "2.21.0 2026-12-24 Resume from role receipts and the matching revision"
     - "2.20.4 2026-12-04 Carry current card constraints and employee results across handoffs"
     - "2.19.0 2026-11-18 Align bounded operation, evidence and final release boundaries"
     - "2.18.0 2026-11-17 Align model routing and stable-prefix method with actual runtime boundaries"
@@ -32,12 +36,39 @@ metadata:
 
 # Artifact conventions
 
+Before closing, account for the last owner message. Record a dated follow-up with evidence and a next check. Say what is proposed, registered, accepted or verified without conflating them. Recheck current corrections before resuming a draft or candidate. Never restart the budget by changing sessions.
+
 ## Purpose
 Use the current task record, approved artifacts and the material supplied with the assignment. Keep artifact headings and item numbers stable so a colleague can find the cited evidence in a fresh session.
 
 When delegating, include current user constraints. Treat Supervisor inferences as assumptions. On return, PM compares the proposed edits with the latest user input or uses the employee's question and progress to resolve a blocker. Returned drafts still need normal validation and release approval.
 
-Plan an upgrade by tracing an ordinary request through each person who acts on it to the result the user receives. Choose the smallest change that works across those handoffs. Verify it through the normal entry point and preserve existing permissions, approvals and caller paths. Ask the user about conflicting requirements or unclear outcomes. Defer speculative edge cases until evidence shows they matter.
+For every upgrade, trace the common user request through the affected callers, roles, skills, tools, stored
+state and recovery path to the result the user receives. Check existing projects and a new project wherever
+the change is shared. Identify what must remain unchanged, what can be reused and how the result will be
+checked. Resolve conflicts from current decisions first. Bring a genuine unresolved trade-off to the owner
+once, with consequences and a recommendation. Prefer the smallest complete change. Leave speculative
+exceptions for a later patch unless they threaten an essential boundary.
+
+Keep decisions, proposed defaults, evidence requests, receipts and verification outcomes distinct. For each
+open dependency retain its source, applicable version, current owner, last verified progress and recovery
+condition. Reuse the existing ledger and working notes. On resumption, recover the original request and the
+latest correction before acting. Recheck only what changed. Preserve valid work across a session change and
+never carry an approval to a different basis.
+
+A change in wording, assignee, elapsed time or session does not justify another user request. On partial
+delivery, record each verified part and identify only the remaining gap. A failed check does not erase an
+earlier decision. A correction applies only to the affected part of the plan.
+
+For authorized internal work, record the producer and the agreed task-local manifest location in the handoff.
+Write the actual result first, then publish a complete SHA256SUMS.txt atomically in that folder. If no location
+was agreed and an internal wait is already open, use workspace://run_work/handoff/SHA256SUMS.txt.
+Keep credentials and private material out of handoffs. Use existing access only. An inaccessible result
+belongs with the authorized producer. Do not ask the user to carry records between roles.
+
+Separate waiting for a producer from waiting for a user decision. A receipt can resolve a dependency without
+changing scope. Carry forward any independent instruction that still applies. Do not create a new request for
+the same missing result merely because a session resumed.
 
 **Language**: the text of artifacts is written in the language the user writes in; section headings stay in English
 exactly as listed here and in the output requirements (Kernel parses some of them: background archive, user-profile
@@ -97,9 +128,9 @@ The Supervisor reads the notes to follow the PM's thinking, but arranges the nex
 1 Purpose · 2 Business goals and success criteria · 3 Users and usage scenarios · 4 Organisation and industry background ·
 5 Scope (in scope / out of scope) · 6 Constraints (budget, time, compliance, technology) · 7 Routing (aliases, typical
 requests, requests it does not handle).
-The background archive is not in the charter file but in `knowledge/background.md`: when a requirements document is
-approved, Kernel appends its section 10 there automatically with date and task; it is given to you every turn with the
-charter (shown as the charter's last section, the background archive), and the latest entry wins. Charters of early
+Kernel appends approved background observations to `knowledge/background.md` with date and task.
+Look up this archive explicitly when relevant. Treat legacy notes as unverified history until their source,
+scope and current validity are checked. A later import cannot supersede an explicit correction. Charters of early
 projects may still have a change-log section that is no longer updated; reasons for changes go into the iteration record.
 Known, long-lasting constraints on folders or delivery locations, data retention requirements and important exceptions may
 be noted briefly under constraints; no new required section and no complete file list. Old projects without such a note
@@ -317,3 +348,12 @@ and final reports separately. Results must stay readable after the task ends; do
 A fresh session may follow a role, selected-skill/support-file or tool change. Resume from current documents and ledger,
 not from old instructions. Record the skill path/version actually read when observable; selection alone is not usage.
 Small changes use task_contract plus operation_scope and implementation_report; no duplicate full design document.
+
+## Resuming after a handoff
+Use the current task's Kernel handoff facts before asking the owner to relay records. Compare the
+assignment, input document hashes, actual role, completion and submitted revision. Distinguish dispatch
+from receipt, receipt from acceptance, and acceptance from release. Role summaries can refer to newer work.
+If the current summary replaced an older one, use its original run and registered revision. A short
+history is not a definitive absence check. Keep the last good reference and outstanding dependencies.
+On a genuine capability gap, name the owner and recovery evidence once. Reopen only affected checks.
+Never expose other projects, source messages, credentials, session identifiers or raw traces.

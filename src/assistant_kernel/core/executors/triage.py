@@ -30,6 +30,8 @@ async def execute_triage(run: dict[str, Any], ctx) -> dict[str, Any]:
     if project_charter:
         stable_sections.append("## Project charter\n\n" + project_charter)
     profile = await asyncio.to_thread(current_profile, settings, project_id, message)
+    from assistant_kernel.core import project_memory
+    profile = await project_memory.context(kernel,run,message,profile)
     if profile:
         stable_sections.append(PROFILE_HEADING + profile)
     stable_sections.append("## Your role in this project\n\n" + config.role_text)

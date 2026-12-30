@@ -11,7 +11,7 @@ from typing import Any
 
 from psycopg.types.json import Jsonb
 
-from assistant_kernel.core import cards, drafts, i18n, iterlog, rules, operations
+from assistant_kernel.core import cards, drafts, i18n, iterlog, rules, operations, design_checks, project_memory
 from assistant_kernel.core.i18n import t
 from assistant_kernel.core.db import all_rows, event, one
 from assistant_kernel.core.skills import SHARED_FILES
@@ -79,10 +79,11 @@ async def enqueue(c, project_id: str, run_type: str, purpose: str = "default", r
                   *, task: dict[str, Any] | None = None, base: dict | None = None) -> dict[str, Any]:
     base = base if base is not None else ({"state_revision": task["state_revision"]} if task else {})
     return await one(
-        c, """INSERT INTO core.runs(project_id, task_id, run_type, purpose, input, base, mutex_key)
-              VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+        c, """INSERT INTO core.runs(project_id, task_id, run_type, purpose, input, base, mutex_key,max_attempts)
+              VALUES (%s, %s, %s, %s, %s, %s, %s,%s) RETURNING *""",
         (project_id, task["task_id"] if task else None, run_type, purpose, Jsonb(run_input or {}),
-         Jsonb(base), f"{MUTEX[run_type]}:{project_id}" if run_type in MUTEX else None))
+         Jsonb(base), f"{MUTEX[run_type]}:{project_id}" if run_type in MUTEX else None,
+         1 if (run_input or {}).get('memory_only') else 3))
 
 
 async def enqueue_job(c, job: dict[str, Any], planned, *, manual: bool, mutex_key: str,
@@ -158,6 +159,13 @@ async def to_pm(c, task, turn_input: dict[str, Any], *, stage: str | None = None
         slot = await stage_roles.assignment(c, task, stage)
         if slot:
             turn_input = {**turn_input, 'stage_assignment': slot, 'stage_basis': stage_roles.basis(task)}
+            if stage in ('requirements', 'design'):
+                # Never import arbitrary chat, secrets, or the contents of a different role's draft.
+                turn_input['task_goal'] = task['goal']
+                draft = task['documents'].get('stage_draft') or {}
+                if (draft.get('role') == stage and draft.get('slot') == slot
+                        and draft.get('basis') == turn_input['stage_basis']):
+                    turn_input['draft_to_resume'] = draft['run_id']
     session = task["pm_session"]
     # A new session on a stage change or after SESSION_TURNS turns; it resumes from the ledger, notes and documents.
     fresh = session.get("stage") != stage or (session.get("turns") or 1) >= SESSION_TURNS
@@ -170,18 +178,429 @@ async def to_pm(c, task, turn_input: dict[str, Any], *, stage: str | None = None
     return task
 
 
-async def to_awaiting(c, task, item: dict[str, Any]) -> dict[str, Any]:
+async def _receipt_allowed(c, project_id, settings=None):
+    """Recheck the receiving project and the current verification role under the project lock."""
+    if not await one(c, """SELECT 1 FROM core.projects p JOIN core.project_lifecycle l USING(project_id)
+            LEFT JOIN core.pilot_threads b USING(project_id)
+            WHERE p.project_id=%s AND p.status='active' AND l.lifecycle_state='ready'
+              AND NOT COALESCE(b.paused, false)
+              AND NOT EXISTS (SELECT 1 FROM core.pilot_roles r WHERE r.project_id=p.project_id
+                              AND r.role_id='pm' AND NOT r.active)""", (project_id,)):
+        return False
+    if settings is not None:
+        from assistant_kernel.core.agents import AgentLoader
+        vault = settings.data_root / "vaults" / project_id
+        if (vault / "project.yaml").exists():
+            try:
+                await asyncio.to_thread(AgentLoader(settings).load, project_id, f"project:{project_id}:supervisor")
+            except (OSError, ValueError):
+                return False
+    return True
+
+
+async def _legacy_pm_origin(c, task, shown, origin, kind):
+    """Prove the old display, including replacements that did not change task state."""
+    pid, tid = task["project_id"], task["task_id"]
+    payload = shown["payload"]
+    result = origin["result"] or {}
+    if origin["purpose"] == "review_input":
+        previous = payload.get("replaces")
+        if (not previous or previous != origin["base"].get("item_id")
+                or result.get("decision") != "upgrade" or not await one(c, """SELECT 1 FROM core.task_events e
+                JOIN core.task_events old USING (project_id, task_id)
+                WHERE e.project_id=%s AND e.task_id=%s AND e.kind='card_upgraded' AND e.created_at=%s
+                  AND e.payload->>'old_item'=%s AND e.payload->>'new_item'=%s
+                  AND old.kind='card_item_shown' AND old.payload->>'item_id'=e.payload->>'old_item'
+                  AND old.event_id<%s""",
+                (pid, tid, shown["created_at"], previous, payload["item_id"], shown["event_id"]))):
+            return None
+        result = result.get("item") or {}
+    elif origin["purpose"] == "evaluate":
+        revision = origin["base"].get("state_revision")
+        if type(revision) is not int or revision >= task["state_revision"]:
+            return None
+        if kind == "internal" and result.get("decision") == "propose_next":
+            # post1 parked the blocked independent review instead of dispatching work.
+            check = design_checks.scoped_return(task, origin["input"])
+            if (not check or check.get("state") != "blocked"
+                    or (result.get("target_stage") or task["stage"]) != "design"
+                    or not await one(c, """SELECT 1 FROM core.task_events WHERE project_id=%s AND task_id=%s
+                        AND kind='design_check_result' AND payload->>'state'='blocked'
+                        AND payload->'basis'=%s AND event_id<%s""",
+                        (pid, tid, Jsonb(check["basis"]), shown["event_id"]))):
+                return None
+            condition = _blocked_design_condition(check)
+            # The generic prefix changed at upgrade. Bind the specific checks
+            # to the recorded review and leave the historical display intact.
+            message = payload["content"].get("message", "")
+            if not condition or not isinstance(message, str) or message.partition("\n")[2] != condition:
+                return None
+            return {"receipt_kind": kind, "condition": message}
+    else:
+        return None
+    return result if result.get("decision") == "wait_for_receipt" else None
+
+
+async def _legacy_operation_wait(c, task, reports, cutoff):
+    """Match the request and the actual entry into this operation stage."""
+    pid, tid = task["project_id"], task["task_id"]
+    stage = task["stage"]
+    if task["track"] != "quick" or task["approvals"] or stage not in ("operate", "build"):
+        return False
+    request = await one(c, """SELECT created_at FROM core.messages WHERE project_id=%s AND task_id=%s
+        AND message_id=%s AND direction='inbound' AND role='pm' AND created_at<%s""",
+        (pid, tid, task["source_message_id"], cutoff))
+    if not request:
+        return False
+    entry = await one(c, """SELECT created_at, payload FROM core.task_events WHERE project_id=%s AND task_id=%s
+        AND kind='task_state' AND payload->>'new'='pm' AND payload->>'stage'=%s AND created_at<%s
+          AND event_id > COALESCE((SELECT max(event_id) FROM core.task_events WHERE project_id=%s AND task_id=%s
+              AND kind='task_state' AND payload->>'stage'<>%s AND created_at<%s), 0)
+        ORDER BY event_id LIMIT 1""", (pid, tid, stage, cutoff, pid, tid, stage, cutoff))
+    if not entry or request["created_at"] >= entry["created_at"]:
+        return False
+    if stage == "operate" and not task["documents"].get("operation_authority"):
+        return not await one(c, """SELECT 1 FROM core.task_events WHERE project_id=%s AND task_id=%s
+            AND kind='task_state' AND payload->>'stage'='build'""", (pid, tid))
+    if not operations.authorized(task):
+        return False
+    if stage == "operate":
+        return True
+    brief = next((r for r in reports if r["report"]["kind"] == "task_contract"), None)
+    when = entry["created_at"]
+    if not brief or not request["created_at"] < brief["ended_at"] < when:
+        return False
+    if entry["payload"]["old"] == "supervising":
+        return bool(await one(c, """SELECT 1 FROM core.task_events WHERE project_id=%s AND task_id=%s
+            AND kind='operation_advance' AND payload->>'target'='build' AND created_at=%s""", (pid, tid, when)))
+    if entry["payload"]["old"] != "awaiting_user":
+        return False
+    return bool(await one(c, """SELECT 1 FROM core.task_events shown JOIN core.messages m
+        ON m.project_id=shown.project_id AND m.body #>> '{card_action,item_id}'=shown.payload->>'item_id'
+        WHERE shown.project_id=%s AND shown.task_id=%s AND shown.kind='card_item_shown'
+          AND shown.payload->>'item_kind'='next_step' AND shown.payload #>> '{content,target_stage}'='build'
+          AND shown.payload #> '{content,operation_authority}'=%s
+          AND shown.created_at>%s AND shown.created_at<%s AND m.created_at=%s
+          AND m.channel='card' AND m.body #>> '{card_action,action}'='execute'""",
+        (pid, tid, Jsonb(task["documents"]["operation_authority"]), brief["ended_at"], when, when)))
+
+
+async def _receipt_current(c, task, req, *, item_id=None, pm_message=False):
+    bundle = (task["documents"].get("implementation_report") or {}).get("bundle_sha")
+    basis = design_checks.current(task)
+    if req.get("basis", basis) != basis:
+        return False
+    if "bundle_sha" in req and req["bundle_sha"] != bundle:
+        return False
+    if "basis" in req and "bundle_sha" in req:
+        return True
+    kind = req.get("kind")
+    if not ((kind == "internal" and "basis" in req and "bundle_sha" not in req)
+            or (kind == "external" and set(req) == {"kind"})
+            or (kind == "candidate_validation" and set(req) == {"kind", "bundle_sha"} and bundle)):
+        return False
+
+    # post1 omitted different bindings for each kind. The last display remains the old wait
+    # throughout its dependency_update, up to the next card replacement.
+    pid, tid = task["project_id"], task["task_id"]
+    shown = await one(c, """SELECT event_id, created_at, payload FROM core.task_events
+        WHERE project_id=%s AND task_id=%s AND kind='card_item_shown'
+        ORDER BY event_id DESC LIMIT 1""", (pid, tid))
+    if not shown or shown["payload"].get("content", {}).get("receipt_requirement") != req:
+        return False
+    if item_id is not None and shown["payload"].get("item_id") != item_id:
+        return False
+    cutoff = shown["created_at"]
+    if pm_message or kind != "internal":
+        origins = await all_rows(c, """SELECT result, base, purpose, input FROM core.runs
+            WHERE project_id=%s AND task_id=%s AND run_type='supervisor'
+              AND status='succeeded' AND ended_at=%s""", (pid, tid, cutoff))
+        if len(origins) != 1:
+            return False
+        origin = origins[0]
+        if pm_message:
+            result = await _legacy_pm_origin(c, task, shown, origin, kind)
+            if not result:
+                return False
+        else:
+            result = origin["result"]
+            if origin["purpose"] != "evaluate" or result.get("decision") != "wait_for_receipt":
+                return False
+        if (pm_message and kind != "candidate_validation"
+                and (not isinstance(result.get("condition"), str)
+                     or result["condition"].strip() != shown["payload"]["content"].get("message"))):
+            return False
+        if (result.get("receipt_kind", "external") != kind
+                or (kind == "candidate_validation" and result.get("bundle_sha") != bundle)
+                or (not pm_message and (type(origin["base"].get("state_revision")) is not int
+                                        or origin["base"]["state_revision"] >= task["state_revision"]))):
+            return False
+    reports = await all_rows(c, """SELECT result->'report' AS report, ended_at FROM core.runs
+        WHERE project_id=%s AND task_id=%s AND run_type='pm_turn' AND status='succeeded'
+          AND result->'report'->>'kind' IN ('task_contract','solution_design','implementation_report')
+        ORDER BY ended_at DESC""", (pid, tid))
+    if any(not r["ended_at"] or r["ended_at"] >= cutoff for r in reports):
+        return False
+    if len({r["ended_at"] for r in reports}) != len(reports):
+        return False
+    latest = {}
+    for row in reports:
+        doc = row["report"]
+        latest.setdefault(doc["kind"], doc)
+    for doc_kind in (*basis, "implementation_report"):
+        doc = task["documents"].get(doc_kind)
+        if doc != latest.get(doc_kind) or (doc and not doc.get("sha256")):
+            return False
+    # A PM message asks for verification only. The original display and the
+    # stage transition must belong to the same evaluation, even on a return.
+    stage = task["stage"]
+    if pm_message:
+        # A review_input replacement keeps the original awaiting_user transition.
+        state = await one(c, """SELECT payload, created_at FROM core.task_events
+            WHERE project_id=%s AND task_id=%s AND kind='task_state' AND event_id<%s
+            ORDER BY event_id DESC LIMIT 1""", (pid, tid, shown["event_id"]))
+        if (not state or state["payload"] != {"old": "supervising", "new": "awaiting_user", "stage": stage}
+                or (origin["purpose"] == "evaluate" and state["created_at"] != cutoff)):
+            return False
+        if await one(c, """SELECT 1 FROM core.task_events WHERE project_id=%s AND task_id=%s
+            AND event_id>%s AND kind='task_state' AND payload->>'stage'<>%s""",
+                     (pid, tid, shown["event_id"], stage)):
+            return False
+        if operations.active(task):
+            return await _legacy_operation_wait(c, task, reports, cutoff)
+    draft_stage = None
+    if (pm_message or kind == "external") and stage in ("requirements", "design"):
+        if not pm_message and not await one(c, """SELECT 1 FROM core.task_events
+            WHERE project_id=%s AND task_id=%s AND kind='task_state' AND created_at=%s
+              AND payload->>'new'='awaiting_user' AND payload->>'stage'=%s""",
+                (pid, tid, cutoff, task["stage"])):
+            return False
+        draft_stage = stage
+        if pm_message and stage == "design" and "design" in task["approvals"]:
+            # A previous Go belongs to the previous design. Prove that the
+            # replacement was saved after that Go and before this display.
+            old = task["approvals"]["design"]
+            if old.get("doc_sha") != basis["solution_design"]:
+                if not basis["solution_design"] or not await one(c, """SELECT 1 FROM core.messages m
+                    JOIN core.task_events e ON e.project_id=m.project_id
+                        AND e.payload->>'item_id'=m.body #>> '{card_action,item_id}'
+                    JOIN core.runs r ON r.project_id=e.project_id AND r.task_id=e.task_id
+                    WHERE e.project_id=%s AND e.task_id=%s AND m.message_id::text=%s
+                      AND e.kind='card_item_shown' AND e.payload #>> '{content,doc_shas,design}'=%s
+                      AND m.channel='card' AND m.body #>> '{card_action,action}'='execute'
+                      AND r.run_type='pm_turn' AND r.status='succeeded'
+                      AND r.result #>> '{report,kind}'='solution_design'
+                      AND r.result #>> '{report,sha256}'=%s AND m.created_at<r.ended_at
+                      AND r.ended_at<%s""", (pid, tid, old.get("message_id"), old.get("doc_sha"), basis["solution_design"], cutoff)):
+                    return False
+                task = {**task, "approvals": {k:v for k,v in task["approvals"].items() if k != "design"}}
+    return await _approvals_at(c, task, cutoff, draft_stage=draft_stage)
+
+
+async def _validation_basis_matches(c, task, item, row):
+    """Bind the validation to its original build turn, even when a later build reuses the same bytes."""
+    pid, tid = task["project_id"], task["task_id"]
+    requirement = item["content"]["receipt_requirement"]
+    report = task["documents"].get("implementation_report") or {}
+    revision = row["base"].get("state_revision")
+    if not report.get("sha256") or type(revision) is not int or revision > task["state_revision"]:
+        return False
+    # The successful PM turn and the validation enqueue share one transaction.
+    # A send-only turn may reference a report accepted by an earlier build.
+    binding = row["input"].get("submission")
+    if binding is not None and not isinstance(binding, dict):
+        return False
+    if "retry_origin" in row["input"]:
+        # A manual Retry has a new cursor, but no new PM submission.
+        origin = row["input"]["retry_origin"]
+        if not origin:
+            return False
+        first = await one(c, """SELECT input, base, created_at FROM core.runs
+            WHERE project_id=%s AND task_id=%s AND run_id::text=%s AND run_type='validation'
+              AND status='failed' AND ended_at<=%s""", (pid, tid, origin, row["created_at"]))
+        if (not first or "retry_origin" in first["input"] or first["input"].get("submission") != binding
+                or first["input"].get("bundle_sha") != row["input"].get("bundle_sha")):
+            return False
+        row = first
+        revision = row["base"].get("state_revision")
+        if type(revision) is not int or revision > task["state_revision"]:
+            return False
+    elif binding is None:
+        # A Retry already queued by post1 has no explicit origin. Its input
+        # is identical to the failure it retried, including the candidate.
+        previous = await _legacy_retry_source(c, task, row)
+        if previous:
+            if len(previous) != 1:
+                return False
+            row = await _legacy_submission(c, task, previous[0])
+            if not row:
+                return False
+            revision = row["base"]["state_revision"]
+        elif await one(c, """SELECT 1 FROM core.runs WHERE project_id=%s AND task_id=%s
+                AND run_type='validation' AND status='failed' AND base->>'state_revision'=%s
+                AND ended_at<=%s""", (pid, tid, str(revision-2), row["created_at"])):
+            return False
+    producers = await all_rows(c, """SELECT run_id, ended_at, result->'report' AS report FROM core.runs
+        WHERE project_id=%s AND task_id=%s AND run_type='pm_turn' AND status='succeeded'
+          AND result->>'outcome'='ready_for_validation' AND input->>'stage'='build'
+          AND base->>'state_revision'=%s AND ended_at<=%s""", (pid, tid, str(revision-2), row["created_at"]))
+    if len(producers) != 1:
+        return False
+    producer = producers[0]
+    if (binding is not None or "retry_origin" in row["input"]) and producer["ended_at"] != row["created_at"]:
+        return False
+    if binding is not None and binding != _validation_submission(task, producer["run_id"]):
+        return False
+    # Check the last accepted report at submission, and reject any intervening
+    # replacement, including a change back to the original document hashes.
+    history = await all_rows(c, """SELECT result->'report' AS report, base->'state_revision' AS rev, ended_at
+            FROM core.runs WHERE project_id=%s AND task_id=%s
+            AND run_type='pm_turn' AND status='succeeded' AND result->'report'->>'kind' IN
+                ('task_contract','solution_design','implementation_report')
+            ORDER BY base->'state_revision' DESC""", (pid, tid))
+    if not history or history[0]["report"] != report:
+        return False
+    if any(type(r["rev"]) is not int or r["rev"] > revision-2 or not r["ended_at"]
+           or r["ended_at"] > row["created_at"] for r in history):
+        return False
+    if len({r["rev"] for r in history}) != len(history):
+        return False
+    if producer["report"] is not None and (producer["report"] != report or history[0]["rev"] != revision-2):
+        return False
+    if producer["report"] is None and history[0]["rev"] >= revision-2:
+        return False
+    if "basis" in requirement and requirement["basis"] != design_checks.current(task):
+        return False
+    # A new item can be satisfied before its first display. A parked item must
+    # still be the last one shown, including for a legacy form with no basis.
+    shown = await one(c, """SELECT event_id, created_at, payload FROM core.task_events
+        WHERE project_id=%s AND task_id=%s AND kind='card_item_shown'
+        ORDER BY event_id DESC LIMIT 1""", (pid, tid))
+    if task["state"] == "awaiting_user":
+        if not shown or shown["payload"].get("item_id") != item["item_id"]:
+            return False
+        if shown["payload"].get("content", {}).get("receipt_requirement") != requirement:
+            return False
+    elif "basis" not in requirement:
+        return False
+    cutoff = min(shown["created_at"], row["created_at"]) if task["state"] == "awaiting_user" else row["created_at"]
+    return await _approvals_at(c, task, cutoff)
+
+
+async def _approvals_at(c, task, cutoff, *, draft_stage=None):
+    pid, tid = task["project_id"], task["task_id"]
+    # Unrelated updates need not invalidate delivery. Check each applicable approval against
+    # the version, recorded Go message and the corresponding next-step item.
+    for kind in ("requirements", "design"):
+        sha = rules.doc_sha(task, rules.DOCUMENT_FOR_APPROVAL[kind])
+        if kind == draft_stage and kind not in task["approvals"]:
+            continue
+        if not sha:
+            if draft_stage == "design" and kind == "requirements":
+                return False
+            if task["approvals"].get(kind) or (task["stage"] in ("build", "review", "release")
+                    and task.get("execution_mode") != "operation" and (kind == "requirements" or task["track"] == "full")):
+                return False
+            continue
+        if not rules.approval_valid(task, kind):
+            return False
+        if not await one(c, """SELECT 1 FROM core.task_events e JOIN core.messages m
+                ON m.project_id=e.project_id AND m.body #>> '{card_action,item_id}'=e.payload->>'item_id'
+            WHERE e.project_id=%s AND e.task_id=%s AND e.kind='card_item_shown'
+              AND e.payload->>'item_kind'='next_step' AND e.payload->'content'->'doc_shas'->>%s=%s
+              AND m.message_id::text=%s AND m.channel='card' AND m.body #>> '{card_action,action}'='execute'
+              AND m.created_at<=%s""",
+            (pid, tid, kind, sha, task["approvals"][kind].get("message_id"), cutoff)):
+            return False
+    return True
+
+
+async def _current_validation(c, task, item, *, requested=None, settings=None):
+    """Only the current matching validation can satisfy this dependency."""
+    requirement = item["content"].get("receipt_requirement") or {}
+    if requirement.get("kind") != "candidate_validation":
+        return None
+    if not await _receipt_allowed(c, task["project_id"], settings):
+        return None
+    bundle = rules.validated_bundle(task)
+    if not bundle or requirement.get("bundle_sha") != bundle:
+        return None
+    latest = await all_rows(c, """SELECT run_id, status, result, input, base, created_at, ended_at FROM core.runs
+        WHERE project_id=%s AND task_id=%s AND run_type='validation' AND input->>'bundle_sha'=%s
+          AND ended_at IS NOT NULL ORDER BY ended_at DESC, created_at DESC LIMIT 2""",
+        (task["project_id"], task["task_id"], bundle))
+    if not latest:
+        return None
+    row = latest[0]
+    if len(latest) == 2 and all(row[key] == latest[1][key] for key in ("ended_at", "created_at")):
+        return None
+    if row["status"] != "succeeded" or (row["result"] or {}).get("passed") is not True:
+        return None
+    verified = row["run_id"]
+    if requested is not None and requested != str(verified):
+        return None
+    if await one(c, """SELECT 1 FROM core.task_events WHERE project_id=%s AND task_id=%s
+                    AND kind='validation_reused' AND run_id=%s""",
+                 (task["project_id"], task["task_id"], verified)):
+        return None
+    if not await _validation_basis_matches(c, task, item, row):
+        return None
+    # A post1 receipt must belong to a candidate wait, not an ordinary field with the same name.
+    # Skip our uncommitted submit. An incomplete historical chain cannot authorize a replay.
+    previous = await all_rows(c, """SELECT w.event_id, w.payload #> '{content,receipt_requirement}' AS req,
+                     EXISTS(SELECT 1 FROM core.runs r WHERE r.task_id=a.task_id AND r.project_id=a.project_id
+                          AND r.run_type='supervisor' AND r.purpose='evaluate' AND r.created_at=a.created_at
+                          AND r.input->>'reason'='answers' AND btrim(r.input #>> '{answers,receipt_run}')=%s)
+                     AS resumed
+        FROM core.task_events a LEFT JOIN core.task_events w ON w.project_id=a.project_id AND w.task_id=a.task_id
+          AND w.kind='card_item_shown' AND w.payload->>'item_id'=a.payload->>'item_id' AND w.event_id<a.event_id
+        WHERE a.project_id=%s AND a.task_id=%s AND a.kind='card_action' AND a.payload->>'action'='submit'
+          AND a.payload->>'item_id' IS DISTINCT FROM %s AND btrim(a.payload #>> '{answers,receipt_run}')=%s""",
+        (str(verified),task["project_id"],task["task_id"],item["item_id"] if requested is not None else None,str(verified)))
+    for prior in previous:
+        req = prior["req"] or {}
+        if prior["event_id"] is not None and req.get("kind") != "candidate_validation":
+            continue  # A regular business field happened to be named receipt_run.
+        if req.get("bundle_sha") == bundle and prior["resumed"]:
+            return None  # A prior submit already resumed this candidate.
+        # Missing or contradictory history must not grant a second use.
+        if not await one(c, """SELECT 1 FROM core.task_events WHERE task_id=%s
+                             AND kind='validation_history_incomplete' AND run_id=%s""", (task["task_id"], verified)):
+            await event(c, task["project_id"], "validation_history_incomplete",
+                        task_id=task["task_id"], run_id=verified, item=item["item_id"])
+        return None
+    await event(c, task["project_id"], "validation_reused", task_id=task["task_id"], run_id=verified)
+    return verified
+
+
+async def to_awaiting(c, task, item: dict[str, Any], *, settings=None) -> dict[str, Any]:
+    if verified := await _current_validation(c, task, item, settings=settings):
+        return await to_supervising(c, task, "validation_passed", validation_run_id=str(verified))
     task = await _update(c, task, state="awaiting_user")
     await cards.replace_task_item(c, task["project_id"], task["task_id"], item)
     return task
 
 
-async def to_validating(c, task) -> dict[str, Any]:
+def _validation_submission(task, run_id):
+    return {"pm_run": str(run_id), "report": task["documents"]["implementation_report"]["sha256"],
+            "basis": design_checks.current(task),
+            "approvals": {name: task["approvals"].get(name, {}).get("message_id")
+                          for name in ("requirements", "design")}}
+
+
+async def to_validating(c, task, *, pm_run_id=None, retry=None) -> dict[str, Any]:
     task = await _update(c, task, state="validating")
     bundle = (task["documents"].get("implementation_report") or {}).get("bundle_sha")
-    await enqueue(c, task["project_id"], "validation", "default",
-                  {"bundle_sha": bundle, **({"operation_authority": task["documents"].get("operation_authority")}
-                                           if operations.active(task) else {})}, task=task)
+    inputs = {"bundle_sha": bundle}
+    if pm_run_id is not None:
+        inputs["submission"] = _validation_submission(task, pm_run_id)
+    elif retry is not None:
+        inputs["retry_origin"] = retry.get("retry_origin", retry["failed_run"])
+        if "submission" in retry:
+            inputs["submission"] = retry["submission"]
+    if operations.active(task):
+        inputs["operation_authority"] = task["documents"].get("operation_authority")
+    await enqueue(c, task["project_id"], "validation", "default", inputs, task=task)
     return task
 
 
@@ -225,7 +644,7 @@ async def close(c, task, state: str, reason: str, published_files: list[str] | N
         origin_chat = await one(c, """SELECT channel, chat_id, user_id FROM core.messages
             WHERE project_id=%s AND message_id=%s AND direction='inbound'""",
             (pid, task['source_message_id']))
-    receipt = await notify(c, pid, "pm",
+    receipt = None if reason in ('verified_read_only', 'review_withdrawn') else await notify(c, pid, "pm",
                  (t("mx.task_completed", goal=task["goal"][:100])
                   + ("\n" + t("mx.published_files", files=files) if files else ""))
                  if state == "completed" else t("mx.task_stopped", goal=task["goal"][:100]),
@@ -259,6 +678,8 @@ async def close(c, task, state: str, reason: str, published_files: list[str] | N
                   if m["role"] == "pm" and m["message_id"] != task.get("source_message_id") and m["body"].get("text")
                   and (seen["at"] is None or m["created_at"] > seen["at"])]
         if unread:
+            for message in unread:
+                await project_memory.pending(c,task,message["message_id"])
             await notify(c, pid, "pm", t("mx.unread_intro") + "\n"
                          + "\n".join(f"- {m['body']['text'][:200]}" for m in unread[:5])
                          + "\n" + t("mx.unread_outro"), task_id=task["task_id"])
@@ -438,6 +859,9 @@ async def activate_next(c, project_id: str) -> dict[str, Any] | None:
         return await to_pm(c, task, {"kind": "operation", "instruction": task["goal"]})
     if task["kind"] == "evolution":   # the weekly review runs unattended; the user decides on its proposals
         instruction = EVOLUTION_INSTRUCTION
+        if project_memory.due_task(task):
+            return await to_pm(c,task,{"kind":"instruction","owner_review":True,
+                "instruction":"Review only the authorized follow-up and its evidence. No implementation or external action."})
         if task.get("review_profile") == "chief_of_staff":
             instruction = ("Review the user's stated goals, constraints and prior advice using this project's records "
                            "and explicitly authorized project reads. Separate facts, assumptions and missing coverage. "
@@ -482,15 +906,41 @@ def is_cursor(task: dict[str, Any] | None, run: dict[str, Any]) -> bool:
 
 # ---------------------------------------------------------------- run results
 
-async def _return_staff_check(c, run, evidence):
+async def _require_design_check(c, task):
+    if not task["documents"].get("design_check"):
+        task = await _update(c, task, documents={**task["documents"], "design_check": {
+            "state": "required", "basis": design_checks.current(task)}})
+    return task
+
+
+async def _return_staff_check(c, run, evidence, *, result=None, settings=None):
     task = await load_task(c, run['task_id'])
     if not is_cursor(task, run):
         return False
-    original = await one(c, """SELECT input FROM core.runs WHERE project_id=%s AND task_id=%s AND run_id=%s
+    original = await one(c, """SELECT input, result FROM core.runs WHERE project_id=%s AND task_id=%s AND run_id=%s
         AND run_type='supervisor' AND purpose='evaluate'""",
         (run['project_id'], run['task_id'], run['input']['source_run']))
+    if design_checks.isolated(run):
+        record = await design_checks.inspect_result(c, task, run, result or {}, settings=settings)
+        # A missing reply or failed dispatch is evidence of a block, never a passing review.
+        task = await _update(c, task, documents={**task["documents"], "design_check": record})
+        evidence["design_check"] = record
+        await event(c, task["project_id"], "design_check_result", task_id=task["task_id"],
+                    run_id=run["run_id"], state=record["state"], basis=record["basis"])
+    resume = original["input"]
+    if resume.get("pm_questions"):
+        assignment = f"{run['input']['role_id']}: {run['input']['shared_question']}"
+        if run["input"].get("question_routes"):
+            targets = run["input"]["pm_question_ids"]
+            resume = {**resume, "question_routes": run["input"]["question_routes"] + [
+                row for row in original["result"]["question_routes"] if row["covers"][0] not in targets]}
+        resume = _staff_handover(resume, run["input"].get("pm_question_ids", run["input"].get("pm_question_id")), assignment)
+    if design_checks.isolated(run) or resume.get("reason") in ("stage_handoff", "pm_questions"):
+        resume = {"reason": "staff_result", "summary": resume.get("summary", ""),
+                  **{k: resume[k] for k in ("pm_questions", "staff_assignment", "staff_question_ids", "question_routes",
+                                        "private_questions", "stage_question") if resume.get(k)}}
     await enqueue(c, run['project_id'], 'supervisor', 'evaluate',
-                  {**original['input'], 'consulted_role': evidence}, task=task)
+                  {**resume, 'consulted_role': evidence}, task=task)
     return True
 
 
@@ -520,15 +970,19 @@ async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=
                     'question': result.get('question')}
         if run.get('task_id'):
             evidence['stage_basis'] = inp['stage_basis']
-            resumed = await _return_staff_check(c, run, evidence)
+            resumed = await _return_staff_check(c, run, evidence, result=result, settings=settings)
             return resumed and result['outcome'] == 'completed'
         await enqueue(c, run['project_id'], 'supervisor', 'consult', {**inp['source'], 'consulted_role': evidence})
         return run['purpose'] == 'new_question' and result['outcome'] == 'completed'
     if run["run_type"] == "supervisor" and run["purpose"] == "consult":
+        await project_memory.record(c,run,result)
+        if run['input'].get('memory_only'):
+            return
         return await _consult_result(c, run, result, settings=settings)
     if run["run_type"] == "supervisor" and run["purpose"] == "observe":
         return await _observe_result(c, run, result)
     if run["run_type"] == "triage":
+        await project_memory.record(c,run,result)
         return await _triage_result(c, run, result, settings=settings)
     if run["run_type"] == "job":
         return await _job_result(c, run, result)
@@ -537,6 +991,11 @@ async def on_result(c, run: dict[str, Any], result: dict[str, Any], *, settings=
         return await _review_input_result(c, task, run, result)
     if not is_cursor(task, run):
         await event(c, run["project_id"], "stale_result", task_id=run["task_id"], run_id=run["run_id"])
+        return False
+    if run['run_type'] in ('pm_turn','supervisor') and task['kind'] != 'evolution':
+        await project_memory.record(c,run,result,task)
+    if project_memory.due_task(task) and not await project_memory.live(c,task):
+        await close(c,task,'cancelled','review_withdrawn')
         return False
     if run['input'].get('stage_assignment') and run['run_type'] == 'pm_turn':
         return await _stage_result(c, task, run, result, settings)
@@ -590,11 +1049,28 @@ async def _stage_result(c, task, run, result, settings):
                              input_messages=[str(message['message_id']) for message in pending])
         return False
     if work.get('outcome') == 'needs_pm' and work.get('question'):
+        # Keep draft text on its producing run. A pointer is not a submitted document or an approval.
+        if (role in ('requirements', 'design') and not work.get('credential_request')
+                and isinstance(work.get('draft_markdown'), str) and work['draft_markdown'].strip()):
+            draft = {'role': role, 'run_id': str(run['run_id']), 'slot': inp['stage_assignment'],
+                     'basis': inp['stage_basis']}
+            task = await _update(c, task, documents={**task['documents'], 'stage_draft': draft})
+            await event(c, task['project_id'], 'stage_draft_saved', task_id=task['task_id'],
+                        run_id=run['run_id'], role=role)
+        if _technical(work) and not work.get("credential_request"):
+            if role == 'design' and work['handoff'] == 'design_review':
+                task = await _require_design_check(c, task)
+            await to_supervising(c, task, 'stage_handoff', stage_role=role, handoff=work['handoff'],
+                                 summary=work.get('progress', ''), internal_request=work['question'],
+                                 source_stage_run=str(run['run_id']))
+            return False
         question = {'id': 'stage_input', 'text': work['question']}
+        if work.get("handoff") == "user":
+            question["handoff"] = "user"
         if work.get('credential_request'):
             question['credential'] = work['credential_request']
             question['text'] = f"Project credential for {question['credential']['service']}: {question['credential']['purpose']}"
-        await to_supervising(c, task, 'pm_questions', pm_questions=[question],
+        await to_supervising(c, task, 'pm_questions', pm_questions=[question], stage_question=True,
                              summary=work.get('progress', ''))
         return False
     if (work.get('outcome') != 'completed' or not isinstance(work.get('summary'), str)
@@ -629,6 +1105,10 @@ async def _stage_result(c, task, run, result, settings):
 async def _pm_result(c, task, run, result, *, settings=None) -> None:
     outcome = result.get("outcome")
     docs = dict(task["documents"])
+    if task['kind']=='evolution' and task['origin']=='schedule':
+        docs.pop('review_result',None)
+        if isinstance(result.get('review_result'),dict) and (result.get('report') or {}).get('kind')=='improvement_proposal':
+            docs['review_result']=result['review_result']
     report = result.get("report")
     if report:
         if report.get("kind") not in ("task_contract", "solution_design", "implementation_report", "review_report",
@@ -638,6 +1118,8 @@ async def _pm_result(c, task, run, result, *, settings=None) -> None:
         if report["kind"] == "review_report":
             report = {**report, "run_id": str(run["run_id"])}
         docs[report["kind"]] = report
+        if "stage_draft" in docs and docs["stage_draft"]["role"] == run["input"].get("stage"):
+            docs.pop("stage_draft")
     for free in result.get("free_documents") or []:   # working notes, domain brief: saved without approval
         if free.get("kind") not in drafts.FREE_DOCUMENTS or not free.get("sha256"):
             raise InvalidResult("free documents need a known kind and sha256")
@@ -667,10 +1149,15 @@ async def _pm_result(c, task, run, result, *, settings=None) -> None:
     final_product_report = (str(task.get('source_ref') or '').startswith('product-run:') and
                             operations.active(task) and outcome == 'completed' and report and
                             report.get('kind') == 'operation_report')
-    if summary and not final_product_report:
+    instruction = run["input"].get("instruction")
+    public_summary = summary
+    if summary and isinstance(instruction, str) and len(instruction) > 200:
+        public_summary = summary.replace(instruction, "").strip()
+    if (public_summary and not final_product_report and not (task['kind']=='evolution'
+            and task['origin']=='schedule' and docs.get('review_result') and await project_memory.live(c,task))):
         pid = task["project_id"]
         await notify(c, pid, "pm", t("mx.pm_summary", stage=i18n.stage_name(task["stage"]),
-                                      summary=summary), task_id=task["task_id"])
+                                      summary=public_summary), task_id=task["task_id"])
     if operations.active(task) and outcome == "completed" and task["stage"] == "operate" and report and report["kind"] == "operation_report":
         if not report.get("operation_checked"):
             raise InvalidResult("operation report needs executor-checked artifacts and content")
@@ -685,19 +1172,17 @@ async def _pm_result(c, task, run, result, *, settings=None) -> None:
         return
     if outcome == "needs_input":
         questions = _checked_questions(result.get("questions"))
-        if operations.active(task):
-            await to_awaiting(c, task, _raw_pm_questions(task, questions))
-            return
-        if any(isinstance(q.get("credential"), dict) or isinstance(q.get("model_setup"), dict) for q in questions):
-            # A credential or a model vendor key goes straight to the user (Kernel stores the answer, ROUND5 D8 and
-            # assistant-model-routing); no relay that could drop the marker.
+        private = [q for q in questions if _private_question(q)]
+        ordinary = [q for q in questions if not _private_question(q)]
+        if not ordinary:
             await to_awaiting(c, task, _raw_pm_questions(task, questions, t("mx.pm_credentials")))
         else:
-            await to_supervising(c, task, "pm_questions", pm_questions=questions, summary=summary)
+            await to_supervising(c, task, "pm_questions", pm_questions=ordinary, private_questions=private,
+                                 summary=summary)
     elif outcome == "ready_for_validation":
         if task["stage"] != "build" or not (docs.get("implementation_report") or {}).get("bundle_sha"):
             raise InvalidResult("validation needs the build stage and an implementation_report with bundle_sha")
-        await to_validating(c, task)
+        await to_validating(c, task, pm_run_id=run["run_id"])
     elif outcome in ("completed", "failed"):
         await to_supervising(c, task, "pm_" + outcome, summary=summary)
     elif outcome in ("return_to_requirements", "return_to_design"):
@@ -718,13 +1203,120 @@ async def _newer_input(c, task_id, since) -> dict[str, Any] | None:
         ORDER BY at DESC LIMIT 1""", (task_id, since, task_id, since))
 
 
+async def _blocked_design_wait(c, settings, task, data, result):
+    """A blocked review is not itself a design assignment. Never intercept other decisions."""
+    if (result.get('decision') != 'propose_next' or (result.get('target_stage') or task['stage']) != 'design'
+            or (task['documents'].get('stage_draft') or {}).get('role') == 'design'):
+        return None
+    check = design_checks.scoped_return(task, data)
+    if not check or check.get('state') != 'blocked':
+        return None
+    condition = _blocked_design_condition(check)
+    if not condition:
+        return None
+    _, _, live, source = await design_checks.routing_context(c, settings, task, check)
+    if not live or await _newer_input(c, task['task_id'], source['created_at']):
+        return None  # Do not decide from a historical check, or ignore later task input.
+    instruction = result.get('instruction')
+    edit = result.get('revision_edit', instruction)
+    if (isinstance(instruction, str) and isinstance(edit, str) and 0 < len(edit.strip()) <= 512
+            and edit.strip() in (source.get('note') or '') and edit.strip() in instruction):
+        return None  # The owner already requested this edit; no additional approval or receipt.
+    return condition
+
+
+def _blocked_design_condition(check):
+    feasibility = check.get('feasibility') or {}
+    items = feasibility.get('items') or []
+    if (feasibility.get('verdict') != 'blocked' or (check.get('design_verdict') or {}).get('verdict') != 'blocked'
+            or not items or any(row['verdict'] != 'blocked' for row in items)):
+        return None
+    ids = ', '.join(row['id'] for row in items[:6]) + (' …' if len(items) > 6 else '')
+    return t('mx.blocked_design_wait', checks=ids)
+
+
+async def _dependency_updates(c, task, run, settings):
+    """Recheck all arrivals in order, including messages attached after triage."""
+    pid, tid = task["project_id"], task["task_id"]
+    inputs = run["input"]
+    req = inputs.get("receipt_requirement")
+    if req is None:
+        # Older runs didn't carry a scope. Only reuse a displayed wait tied to
+        # the original receipt transaction, never a later card for this task.
+        prior = await one(c, """SELECT w.payload #> '{content,receipt_requirement}' AS req,
+                                       e.payload->>'key' AS key
+            FROM core.task_events w JOIN core.task_events e USING (project_id,task_id)
+            WHERE w.project_id=%s AND w.task_id=%s AND w.kind='card_item_shown'
+              AND e.kind='internal_evidence' AND e.created_at=%s AND w.event_id<e.event_id
+            ORDER BY w.event_id DESC LIMIT 1""", (pid, tid, run["created_at"]))
+        if not prior or not prior["req"]:
+            return inputs
+        req = prior["req"]
+        inputs = {**inputs, "receipt_key": prior["key"]}
+    if not await _receipt_current(c, task, req, pm_message=bool(inputs.get("message_id"))):
+        return inputs
+    if settings is None or not await _receipt_allowed(c, pid, settings):
+        return None
+    rows = await all_rows(c, """SELECT m.message_id, m.body FROM core.messages m
+        WHERE m.project_id=%s AND m.task_id=%s AND m.direction='inbound'
+          AND (m.created_at>%s OR EXISTS (SELECT 1 FROM core.task_events e
+              WHERE e.project_id=m.project_id AND e.task_id=m.task_id AND e.kind='input_attached'
+              AND e.payload->>'message_id'=m.message_id::text AND e.created_at>%s))
+        ORDER BY m.created_at, m.message_id""", (pid, tid, run["started_at"], run["started_at"]))
+    item = {"target": {"id": tid}, "content": {"receipt_requirement": req}}
+    accepted = []
+    for row in rows:
+        body = row["body"]
+        text, images = body.get("text") or "", body.get("images") or []
+        if text.strip() or images:
+            key = await _new_dependency_note(c, task, item, text, images=images)
+            if key:
+                accepted.append((row, key))
+    if not accepted:
+        return None
+    # The executor reads the images from the task's messages. Keep every new
+    # caption in the evaluation, even when the final arrival was a duplicate.
+    return {**inputs, "receipt_requirement": req, "message_id": str(accepted[-1][0]["message_id"]),
+            "receipt_keys": [key for _, key in accepted],
+            "text": "\n".join(row["body"].get("text") or "" for row, _ in accepted)}
+
+
 async def _supervisor_result(c, task, run, result, *, settings=None) -> None:
     newer = await _newer_input(c, task["task_id"], run["started_at"])
+    inputs = run["input"]
+    if newer and inputs.get("reason") == "dependency_update":
+        # A duplicate suppresses re-evaluation, but the original batch still
+        # governs this result, including its required questions and routes.
+        update = await _dependency_updates(c, task, run, settings)
+        newer = update is not None
+        if newer:
+            inputs = update
     if newer:
         # The user said something while Supervisor was thinking: evaluate again with it.
-        await enqueue(c, task["project_id"], "supervisor", "evaluate", run["input"], task=task)
+        await enqueue(c, task["project_id"], "supervisor", "evaluate", inputs, task=task)
         await event(c, task["project_id"], "supervisor_reevaluate", task_id=task["task_id"], run_id=run["run_id"])
         return
+    verified = await project_memory.quiet_review(c,task,run,result)
+    if verified:
+        evidence=task['documents']['review_result']
+        if evidence.get('report') or (isinstance(verified,dict) and verified.get('report')):
+            await notify(c,task['project_id'],'pm',evidence['conclusion']+'\n'+evidence['evidence'],task_id=task['task_id'])
+        return await close(c,task,'completed','verified_read_only')
+    if project_memory.due_task(task) and result.get("decision") not in ("ask_user","wait_for_receipt","propose_cancel"):
+        return await to_awaiting(c,task,_supervisor_item(task,{},dict(decision="wait_for_receipt",
+            receipt_kind="internal",condition=t("memory.missing"))))
+    if inputs and inputs.get("pm_questions") and not inputs.get("stage_question") and inputs.get("reason") != "answers":
+        routed = _route_questions(task, inputs, result)
+        if result.get("decision") != "ask_staff":
+            if "resolved_batch" in routed:
+                batch = routed["resolved_batch"]
+                evidence = await _resolved_staff(c, task, batch)
+                if not evidence:
+                    raise InvalidResult("Question routing: missing or superseded staff receipt")
+                return await to_pm(c, task, {"kind": "answers", "answers": {}, "questions": [],
+                    "question_routes": batch["question_routes"], "staff_evidence": evidence})
+            return await to_awaiting(c, task, routed, settings=settings)
+        run = {**run, "input": {**inputs, "question_routes": routed}}
     if isinstance(result.get('propose_personnel'), dict):
         from assistant_kernel.core import personnel
         try:
@@ -733,9 +1325,52 @@ async def _supervisor_result(c, task, run, result, *, settings=None) -> None:
             return await to_pm(c, task, {'instruction': f'岗位提案需修订：{exc}'})
         return await to_awaiting(c, task, item)
     if result.get('decision') == 'ask_staff':
-        if run['input'].get('reason') != 'pm_completed' or run['input'].get('consulted_role'):
-            raise InvalidResult('A completed PM turn permits one staff check before deciding the next step')
-        return await _ask_staff(c, run, result.get('ask_staff') or {}, task=task)
+        selection = result.get('ask_staff') or {}
+        if not isinstance(selection, dict):
+            raise InvalidResult("Invalid staff selection")
+        question_ids = selection.get("covers") if inputs.get("pm_questions") else []
+        reason = inputs.get("reason")
+        if selection.get("independent_design") is True and selection.get("role_id") != "review":
+            return await _park_handoff(c, task, t("mx.design_check_wait", reason="invalid_reviewer"))
+        check = (selection.get("role_id") == "review" and design_checks.eligible(task)
+                 and (selection.get("independent_design") is True or task["documents"].get("design_check")))
+        if (run['input'].get('consulted_role') or not (
+                reason in ('pm_completed', 'stage_handoff', 'pm_questions', 'dependency_update')
+                or (reason == 'revise' and check))):
+            raise InvalidResult('Only one staff check is permitted for an eligible evaluation')
+        return await _ask_staff(c, run, selection, task=task, settings=settings, question_ids=question_ids)
+    if run['input'].get('reason') == 'stage_handoff':
+        # No automatic echo of a coordination request, nor another trip to the blocked author.
+        if result.get('decision') == 'relay_pm_questions' or (
+                result.get('decision') == 'propose_next'
+                and (result.get('target_stage') or task['stage']) == task['stage']
+                and (task['documents'].get('stage_draft') or {}).get('role') != task['stage']):
+            return await _park_handoff(c, task, run['input'].get('internal_request'))
+    if condition := await _blocked_design_wait(c, settings, task, run['input'], result):
+        return await _park_handoff(c, task, condition)
+    if result.get('decision') == 'propose_next' and run['input'].get('reason') == 'answers':
+        # Only explicitly selected, bounded non-credential answers go on the visible next-step card.
+        # Never copy private conversations or unrelated answers into the team brief.
+        selected_ids = result.get('share_answer_ids')
+        if isinstance(selected_ids, list) and result.get('instruction'):
+            from json import dumps
+            replies = run['input'].get('answers') or {}
+            shared = []
+            for q in run['input'].get('questions') or []:
+                answer = replies.get(q['id'])
+                if (q['id'] in selected_ids and not {'credential','model_setup'} & q.keys()
+                        and isinstance(answer, str) and 0 < len(answer.strip()) <= 2000):
+                    shared.append({'question':q['text'], 'answer':answer})
+            if shared:
+                result = {**result, 'instruction': result['instruction'] + '\n' +
+                          t("mx.confirmed_context") + '\n' + dumps(shared, ensure_ascii=False)}
+    draft = task["documents"].get("stage_draft") or {}
+    if (draft.get("role") == task["stage"] and result.get("decision") == "propose_next"
+            and (task["stage"], result.get("target_stage")) in rules.APPROVAL_FOR_MOVE):
+        return await _park_handoff(c, task, t("mx.draft_wait"))
+    if (result.get("decision") == "propose_next" and result.get("target_stage") == "build"
+            and await design_checks.build_blocked(c, settings, task)):
+        return await _park_handoff(c, task, t("mx.design_check_wait", reason="missing_current_pass"))
     selected = result.get('execution_role')
     from assistant_kernel.core import gitdelivery
     if (isinstance(selected, str) and settings is not None and not gitdelivery.config(settings, task['project_id'])
@@ -772,6 +1407,20 @@ async def _supervisor_result(c, task, run, result, *, settings=None) -> None:
             await to_pm(c, task, {"kind": "operation", "instruction": instruction}, stage=target)
             return
     item = _supervisor_item(task, run['input'], result)
+    # A duplicate can leave no new inputs to enqueue. The original run still owns the wait.
+    original = run["input"]
+    if (original.get("reason") == "dependency_update" and cards.internal_wait(item)
+            and original.get("condition") == item["content"]["message"]
+            and original.get("wait_since")):
+        # The producer may have published while this same dependency was under review.
+        prior = original.get("receipt_requirement") or {}
+        current = item["content"]["receipt_requirement"]
+        same = prior == current
+        if "bundle_sha" not in prior and dict(prior, bundle_sha=current["bundle_sha"]) == current:
+            same = (settings is not None and await _receipt_allowed(c, task["project_id"], settings)
+                    and await _receipt_current(c, task, prior, pm_message=bool(original.get("message_id"))))
+        if same:
+            item["content"]["wait_since"] = original["wait_since"]
     if item['content'].get('decision') == 'release':
         from assistant_kernel.core import stage_roles
         slot = await stage_roles.assignment(c, task, 'release')
@@ -782,7 +1431,7 @@ async def _supervisor_result(c, task, run, result, *, settings=None) -> None:
                 'stage': 'release', 'stage_assignment': slot, 'stage_basis': stage_roles.basis(task),
                 'release_item': item}, task=task)
             return
-    await to_awaiting(c, task, item)
+    await to_awaiting(c, task, item, settings=settings)
 
 
 INFERRED_ITEMS = 3
@@ -808,40 +1457,57 @@ def _supervisor_item(task, run_input: dict[str, Any], result: dict[str, Any]) ->
     """Turn a Supervisor decision into the task's card item, enforcing Kernel rules."""
     decision = result.get("decision")
     message = result.get("message", "")
-    if decision == "relay_pm_questions" and run_input.get("reason") != "pm_questions":
+    pm_questions = run_input.get("pm_questions") if run_input.get("reason") in ("pm_questions", "staff_result") else None
+    if decision == "relay_pm_questions" and not pm_questions:
         decision = "ask_user"   # no PM questions are pending: the model just means "ask the user"
-    if run_input.get("reason") == "pm_questions":
-        pm_questions = run_input["pm_questions"]
-        if (any('credential' in q or 'model_setup' in q for q in pm_questions)
-                or decision != "relay_pm_questions" or not _covers(pm_questions, result)):
+    if decision in ("ask_user", "relay_pm_questions") and isinstance(result.get("questions"), list):
+        questions = result["questions"]
+        if not pm_questions and questions and all(isinstance(q, dict) for q in questions) and any(map(_technical, questions)):
+            visible = [q for q in questions if not _technical(q)]
+            if visible:
+                result = {**result, "questions": visible}
+            else:
+                decision = "wait_for_receipt"
+                result = {"receipt_kind": "internal", "condition": "\n".join(q["text"] for q in _checked_questions(questions))}
+    if pm_questions and (decision != "wait_for_receipt" or any(_owner_question(q) for q in pm_questions)):
+        visible = [q for q in pm_questions if not _technical(q)]
+        if (any('credential' in q or 'model_setup' in q for q in visible)
+                or decision != "relay_pm_questions" or not _covers(visible, result)):
             return _raw_pm_questions(task, pm_questions)
+        if not result.get("questions"):
+            # A suggested answer cannot grant consent. Retain each original question for confirmation.
+            safe = _raw_pm_questions(task, pm_questions)
+            safe["content"]["questions"] = [dict(q, covers=[q["id"]]) for q in visible]
+            safe["content"]["suggested"] = {k: v for k, v in (result.get("suggested") or {}).items()
+                                            if isinstance(v, dict) and isinstance(v.get("answer"), str)}
+            return safe
+        required = {q["id"] for q in visible if q.get("required", True)}
+        questions = [dict(q, required=True) if required.intersection(q.get("covers", [])) else q
+                     for q in _checked_questions(result["questions"])]
         return cards.new_item(target_kind="task", target_id=str(task["task_id"]), kind="questions",
                               origin="pm", deliver_to="pm",
-                              content={"message": message, "questions": _checked_questions(result["questions"]),
+                              content={"message": message, "questions": questions,
                                        "pm_questions": pm_questions, "suggested": result.get("suggested", {})})
     if decision == 'wait_for_receipt':
         condition = result.get('condition')
         if not isinstance(condition, str) or not condition.strip():
             raise InvalidResult('wait_for_receipt requires the missing evidence condition')
         receipt_kind = result.get('receipt_kind', 'external')
+        requirement = {'kind': receipt_kind, 'basis': design_checks.current(task)}
+        bundle = (task['documents'].get('implementation_report') or {}).get('bundle_sha')
+        requirement["bundle_sha"] = bundle
         if receipt_kind == 'candidate_validation':
-            bundle = (task['documents'].get('implementation_report') or {}).get('bundle_sha')
             if not bundle or result.get('bundle_sha') != bundle:
                 raise InvalidResult('Candidate wait requires the current implementation bundle_sha')
-            requirement = {'kind': receipt_kind, 'bundle_sha': bundle}
-            question = f'Run ID for passed Kernel validation of candidate {bundle}'
-            message = question
-        elif receipt_kind == 'external':
-            requirement = {'kind': receipt_kind}
-            message = condition.strip()
-            question = 'Use revise to provide the external receipt or change the requested scope.'
-        else:
+        elif receipt_kind not in ('external', 'internal'):
             raise InvalidResult('Unknown wait receipt kind')
+        if receipt_kind == "internal" and result.get("receipt_manifest"):
+            requirement["receipt_manifest"] = result["receipt_manifest"]
+        # This is a durable cursor, not a question. Keep progress separate from the recovery condition.
         return cards.new_item(target_kind='task', target_id=str(task['task_id']), kind='questions',
                               origin='supervisor', deliver_to='supervisor', content={
-                                  'message': message, 'wait_for_receipt': True, 'receipt_requirement': requirement,
-                                  'questions': [{'id': 'receipt_run', 'text': question,
-                                                 'required': receipt_kind == 'candidate_validation'}]})
+                                  'message': condition.strip(), 'summary': str(message or '').strip(),
+                                  'wait_for_receipt': True, 'receipt_requirement': requirement, 'questions': []})
     if decision == "ask_user":
         return cards.new_item(target_kind="task", target_id=str(task["task_id"]), kind="questions",
                               origin="supervisor", deliver_to="supervisor",
@@ -928,21 +1594,241 @@ def _followups(items) -> list[dict[str, str]]:
     return followups
 
 
+async def _resolved_staff(c, task, batch):
+    """Only a current, accepted lookup for these question IDs can supply internal evidence."""
+    ids = [r["covers"][0] for r in batch["question_routes"] if r.get("resolved") is True]
+    if not ids:
+        return None
+    from assistant_kernel.core import stage_roles
+    lookup = batch.get("consulted_role") or {}
+    basis = {**stage_roles.basis(task), "stage": task["stage"],
+             "candidate_sha": (task["documents"].get("implementation_report") or {}).get("bundle_sha")}
+    if lookup.get("outcome") != "completed" or lookup.get("stage_basis") != basis:
+        return None
+    row = await one(c, """SELECT a.input, a.result->>'summary' AS report FROM core.pilot_role_work w
+        JOIN core.runs a ON a.run_id=w.accepted_run AND a.project_id=w.project_id
+        JOIN core.pilot_roles r ON r.project_id=w.project_id AND r.role_id=w.role_id
+        JOIN core.pilot_threads b ON b.project_id=w.project_id
+        WHERE w.project_id=%s AND w.role_id=%s AND w.work_id=%s AND w.accepted_run=%s AND a.task_id=%s
+        AND a.run_type='role_turn' AND a.purpose='new_question' AND a.status='succeeded'
+        AND a.result->>'outcome'='completed' AND r.active AND b.role_delivery AND NOT b.paused AND b.dispatch_mode='team'
+        AND a.result->'pilot_receipt'->>'config_sha256'=r.config_sha256
+        AND a.result->'pilot_receipt'->>'generation'=b.generation::text""",
+        (task["project_id"], lookup.get("role_id"), lookup.get("work_id"),
+         lookup.get("consultation_run"), task["task_id"]))
+    if not row or not (row["report"] or "").strip() or not set(ids) <= set(row["input"].get("pm_question_ids", [])):
+        return None
+    return {"ids": ids, "report": row["report"], "run_id": lookup["consultation_run"]}
+
+
+def _route_questions(task, inputs, result):
+    """Validate one PM batch before dispatch, waiting, or replacing an Answer."""
+    original = inputs["pm_questions"]
+    by_id = {q["id"]: q for q in original}
+    previous = {row["covers"][0]: row for row in inputs.get("question_routes", [])}
+    decision = result.get("decision")
+    asking = decision in ("ask_user", "relay_pm_questions")
+    staff = decision == "ask_staff"
+    selection = result.get("ask_staff") if staff else {}
+    rows = result.get("question_routes", [])
+    fields = result.get("questions", [])
+    if (not isinstance(rows, list) or not isinstance(fields, list)
+            or not isinstance(selection, dict) or result.get("propose_personnel")
+            or decision not in ("ask_user", "relay_pm_questions", "ask_staff", "wait_for_receipt")
+            or (fields and not asking)):
+        raise InvalidResult(f"Question routing: invalid decision or batch. Required IDs {list(by_id)!r}")
+    routes = {}
+    visible = {}
+    errors = []
+
+    def covered(row):
+        ids = row.get("covers") if isinstance(row, dict) else None
+        if not isinstance(ids, list) or len(ids) != 1 or not isinstance(ids[0], str) or ids[0] not in by_id:
+            errors.append(f"invalid covers {ids!r}")
+            return None
+        return ids[0]
+
+    for row in rows:
+        key = covered(row)
+        if key is None:
+            continue
+        if (key in routes or row.get("route") not in ("user", "uncertain", "internal")
+                or not isinstance(row.get("resolved", False), bool)):
+            errors.append(key)
+        routes[key] = row
+    for q in _checked_questions(fields) if fields else []:
+        key = covered(q)
+        if key is None:
+            continue
+        if (key in visible or _private_question(q) or q.get("handoff") not in (None, "user")
+                or (q["id"] in by_id and q["id"] != key)
+                or (key in routes and routes[key]["route"] != "user")):
+            errors.append(key)
+        visible[key] = q
+        routes.setdefault(key, {"covers": [key], "route": "user"})
+    missing = [q["id"] for q in original if q.get("required", True) and q["id"] not in routes]
+    if missing or errors:
+        raise InvalidResult(f"Question routing: missing IDs {missing!r}. Invalid or conflicting covers {errors!r}")
+
+    targets = selection.get("covers", [])
+    if staff and (not isinstance(targets, list) or not targets or not all(
+            isinstance(k, str) and k in routes for k in targets) or len(set(targets)) != len(targets)
+            or not isinstance(selection.get("role_id"), str) or not selection["role_id"].strip()
+            or not isinstance(selection.get("question"), str) or not selection["question"].strip()):
+        raise InvalidResult("Question routing: invalid staff covers or assignment")
+    if staff and (selection.get("independent_design") or
+                  (selection["role_id"] == "review" and task["documents"].get("design_check"))):
+        raise InvalidResult("Question routing: a fact check cannot start a design review")
+    suggestions = result.get("suggested") or {}
+    if not isinstance(suggestions, dict):
+        raise InvalidResult("Question routing: invalid suggestions")
+    normalized = []
+    questions = []
+    handover = []
+    pending = []
+    for key, original_q in by_id.items():
+        row = routes.get(key)
+        if row is None:
+            # An optional preference remains available unless explicitly routed.
+            row = previous.get(key, {"covers": [key], "route": "user"})
+        route = row["route"]
+        prior = previous.get(key, {})
+        user = _owner_question(original_q) or prior.get("route") == "user"
+        if row.get("resolved") is True and (route != "internal" or staff or not row.get("role_id")
+                or original_q.get("handoff") != "internal"):
+            raise InvalidResult(f"Question routing: cannot resolve {key} as a staff fact")
+        if user and (route != "user" or key in targets):
+            raise InvalidResult(f"Question routing: protected user ID {key}")
+        if key in targets and route != "internal":
+            raise InvalidResult(f"Question routing: conflicting staff target {key}")
+        if route == "internal":
+            role = row.get("role_id")
+            producer = row.get("producer")
+            condition = row.get("condition")
+            if role:
+                if (not isinstance(role, str) or producer or condition or row.get("receipt_kind")
+                        or (staff and (key not in targets or role != selection["role_id"]))
+                        or (not staff and (key not in inputs.get("staff_question_ids", [])
+                                           or prior.get("role_id") != role))):
+                    raise InvalidResult(f"Question routing: unverified role for {key}")
+                if staff:
+                    row = {**row, "question": selection["question"]}
+                else:
+                    row = {**row, "question": prior["question"]}
+                assignment = f"{role}: {row['question']}"
+                confirmed = (not staff and inputs.get("consulted_role", {}).get("outcome") == "completed"
+                             and inputs["consulted_role"].get("role_id") == role)
+                if row.get("resolved") is True:
+                    if not confirmed:
+                        raise InvalidResult(f"Question routing: no completed lookup for {key}")
+                    normalized.append(row)
+                    continue
+            else:
+                if (row.get("receipt_kind") not in ("internal", "external", "candidate_validation")
+                        or not all(isinstance(v, str) and v.strip() for v in (producer, condition))
+                        or key in targets):
+                    raise InvalidResult(f"Question routing: unverified dependency for {key}")
+                assignment = f"{producer}: {condition}"
+                confirmed = True
+            if staff and key in targets:
+                normalized.append(row)
+                continue
+            if not confirmed or original_q.get("handoff") != "internal":
+                # A one-sided assignment is still an open question.
+                row = {**row, "route": "uncertain"}
+                route = "uncertain"
+            else:
+                pending.append(row)
+                handover.append(dict(original_q, text=f"[internal] {original_q['text']}\n{assignment}"))
+        if route == "uncertain":
+            if not all(isinstance(row.get(k), str) and row[k].strip() for k in ("recommendation", "explanation")):
+                raise InvalidResult(f"Question routing: missing recommendation or explanation for {key}")
+            q = dict(original_q, covers=[key], required=False, recommended=row["recommendation"],
+                     text=original_q["text"] + "\n" + row["explanation"])
+            questions.append(q)
+            handover.append(original_q)
+        elif route == "user":
+            q = visible.get(key, original_q)
+            if q.get("options") and original_q.get("options") and q["options"] != original_q["options"]:
+                raise InvalidResult(f"Question routing: changed choices for {key}")
+            if original_q.get("options") and not q.get("options"):
+                q = {**q, "options": original_q["options"]}
+            q = {**original_q, **q, "covers": [key], "handoff": "user",
+                 "required": original_q.get("required", True) or q.get("required", False)}
+            if original_q.get("single_choice"):
+                q["single_choice"] = True
+            if key in inputs.get("staff_question_ids", []) and not staff:
+                if not q.get("recommended") or not str(result.get("message") or "").strip():
+                    raise InvalidResult(f"Question routing: provide a recommendation and impact for {key}")
+            questions.append(q)
+            handover.append(dict(original_q, handoff="user"))
+        normalized.append(row)
+    if staff:
+        return normalized
+    private = inputs.get("private_questions", [])
+    context = {k: inputs[k] for k in ("pm_questions", "private_questions", "staff_question_ids",
+                                       "staff_assignment", "consulted_role") if k in inputs}
+    if questions or private:
+        questions.extend(private)
+        handover.extend(private)
+        _checked_questions(questions)
+        suggested = {key: value for key, value in suggestions.items()
+                     if key in visible and isinstance(value, dict) and isinstance(value.get("answer"), str)}
+        return cards.new_item(target_kind="task", target_id=str(task["task_id"]), kind="questions",
+                              origin="pm", deliver_to="pm", content={
+                                  "message": result.get("message", ""), "questions": questions,
+                                  "pm_questions": handover, "suggested": suggested,
+                                  "question_batch": {**context, "question_routes": normalized}})
+    if not pending and asking and any(row.get("resolved") is True for row in normalized):
+        return {"resolved_batch": {**context, "question_routes": normalized}}
+    if decision != "wait_for_receipt" or not pending:
+        raise InvalidResult("Question routing: a background dependency needs wait_for_receipt")
+    for row in pending:
+        if not row.get("role_id") and (row["receipt_kind"] != result.get("receipt_kind", "external")
+                                      or row["condition"] != result.get("condition")):
+            raise InvalidResult("Question routing: conflicting wait conditions")
+    item = _supervisor_item(task, {}, result)
+    item["content"]["question_batch"] = {**context, "question_routes": normalized}
+    return item
+
+
 def _covers(pm_questions: list[dict], result: dict[str, Any]) -> bool:
     required = {q["id"] for q in pm_questions if q.get("required", True)}
+    if (not isinstance(result.get("suggested") or {}, dict)
+            or not isinstance(result.get("questions") or [], list)
+            or any(not isinstance(q, dict) or not isinstance(q.get("covers", []), list)
+                   or not all(isinstance(k, str) for k in q.get("covers", []))
+                   for q in result.get("questions") or [])):
+        return False
     covered = {pm_id for q in result.get("questions") or [] for pm_id in q.get("covers", [])}
-    return required <= covered | set(result.get("suggested") or {})
+    # Never silently replace a required decision with a suggestion in a mixed batch.
+    return required <= (covered if result.get("questions") else set(result.get("suggested") or {}))
 
 
 def _raw_pm_questions(task, pm_questions, message: str | None = None) -> dict[str, Any]:
     return cards.new_item(target_kind="task", target_id=str(task["task_id"]), kind="questions",
                           origin="kernel", deliver_to="pm",
-                          content={"message": message or t("mx.pm_raw"), "questions": pm_questions,
+                          content={"message": message or t("mx.pm_raw"),
+                                   "questions": pm_questions,
                                    "pm_questions": pm_questions})
 
 
+def _private_question(q):
+    return "credential" in q or "model_setup" in q
+
+
+def _owner_question(q):
+    return q.get("handoff") == "user" or _private_question(q)
+
+
+def _technical(q):
+    return q.get("handoff") in ("internal", "design_review") and not _owner_question(q)
+
+
 def _checked_questions(questions) -> list[dict[str, Any]]:
-    if not questions or not all(isinstance(q, dict) and q.get("id") and q.get("text") for q in questions):
+    if not isinstance(questions, list) or not questions or not all(
+            isinstance(q, dict) and isinstance(q.get("id"), str) and q["id"].strip()
+            and isinstance(q.get("text"), str) and q["text"].strip() for q in questions):
         raise InvalidResult("questions need an id and text")
     if len({q["id"] for q in questions}) != len(questions):
         raise InvalidResult("question ids must be unique")
@@ -1065,31 +1951,62 @@ async def _review_input_result(c, task, run, result) -> None:
     if not task or task["state"] != "awaiting_user" or not item or item["item_id"] != run["base"].get("item_id"):
         await event(c, run["project_id"], "stale_result", task_id=run["task_id"], run_id=run["run_id"])
         return
+    await project_memory.record(c,run,result,task)
+    if result.get("decision") != "keep" and item["content"].get("question_batch"):
+        proposal = result.get("item") or {}
+        if proposal.get("decision") not in ("ask_user", "relay_pm_questions", "wait_for_receipt"):
+            raise InvalidResult("Question routing: a redraw must preserve unresolved questions")
+        new = _route_questions(task, item["content"]["question_batch"], proposal)
+        if "resolved_batch" in new:
+            raise InvalidResult("Question routing: a card revision cannot complete a staff check")
+    else:
+        new = None
     if result.get("profile_observations"):
         message = await one(c, "SELECT user_id FROM core.messages WHERE message_id=%s", (run["input"]["message_id"],))
         await _record_profile(c, run, message or {"user_id": None}, result["profile_observations"])
     if result.get("propose_new_task"):   # the user's new message is a separate piece of work (system map F8)
         await _propose_new_task(c, run, result["propose_new_task"], run["input"]["message_id"], after=task["goal"])
     if result.get("decision") != "keep":
-        item = await _upgrade_item(c, task, item, result.get("item") or {})
+        item = await _upgrade_item(c, task, item, result.get("item") or {}, new=new)
     newer = await _newer_input(c, task["task_id"], run["started_at"])
     if newer:   # the user wrote again while this review ran: review the card once more
         await enqueue(c, task["project_id"], "supervisor", "review_input", {"message_id": str(newer["message_id"])},
                       task=task, base={"item_id": item["item_id"]})
 
 
-async def _upgrade_item(c, task, old_item, proposal: dict[str, Any]) -> None:
+async def _upgrade_item(c, task, old_item, proposal: dict[str, Any], *, new=None) -> None:
     run_input = {}
     if old_item["deliver_to"] == "pm" and old_item["content"].get("pm_questions"):
         run_input = {"reason": "pm_questions", "pm_questions": old_item["content"]["pm_questions"]}
-    new = _supervisor_item(task, run_input, proposal)
+    new = new or _supervisor_item(task, run_input, proposal)
+    if old_item["content"].get("question_batch"):
+        new_fields = {q["id"]: q.get("covers") for q in new["content"]["questions"]}
+        changed = {q["id"]: "" for q in old_item["content"]["questions"]
+                   if q["id"] not in new_fields or new_fields[q["id"]] != q.get("covers")}
+        if changed:
+            await cards.save_draft(c, task["project_id"], task["task_id"], changed)
     await cards.replace_task_item(c, task["project_id"], task["task_id"], new)
     await event(c, task["project_id"], "card_upgraded", task_id=task["task_id"],
                 old_item=old_item["item_id"], new_item=new["item_id"])
     return new
 
 
-async def _ask_staff(c, run, selection, *, task=None):
+async def _park_handoff(c, task, condition=None):
+    condition = condition.strip() if isinstance(condition, str) else ""
+    item = _supervisor_item(task, {}, {"decision": "wait_for_receipt", "receipt_kind": "internal",
+        "condition": t("mx.internal_wait") + ("\n" + condition if condition else "")})
+    await to_awaiting(c, task, item)
+
+
+def _staff_handover(inputs, question_ids, assignment):
+    if not question_ids:
+        return {**inputs, "staff_assignment": assignment}
+    if isinstance(question_ids, str):
+        question_ids = [question_ids]
+    return {**inputs, "staff_question_ids": question_ids, "staff_assignment": assignment}
+
+
+async def _ask_staff(c, run, selection, *, task=None, settings=None, question_ids=None):
     brief = selection.get('question')
     if not isinstance(brief, str) or not 0 < len(brief.strip()) <= 2400:
         raise InvalidResult('A specialist needs a bounded shared question')
@@ -1097,16 +2014,85 @@ async def _ask_staff(c, run, selection, *, task=None):
         JOIN core.pilot_threads b USING(project_id) WHERE r.project_id=%s AND r.role_id=%s AND r.active
         AND b.dispatch_mode='team' AND b.role_delivery AND NOT b.paused AND COALESCE(r.appointment->'pending_skills','[]'::jsonb)='[]'::jsonb''',
         (run['project_id'], str(selection.get('role_id'))))
+    independent = None
+    requested = (task and selection.get("role_id") == "review" and
+                 (selection.get("independent_design") is True or
+                  (task.get("stage") == "design" and task["documents"].get("design_check"))))
+    if requested:
+        if not design_checks.eligible(task):
+            return await _park_handoff(c, task, t("mx.design_check_wait", reason="no_current_design"))
+        formal = await one(c, """SELECT 1 FROM core.pilot_threads
+            WHERE project_id=%s AND stage_roles AND dispatch_mode='team'""", (task["project_id"],))
+        if not formal:
+            return await _park_handoff(c, task, t("mx.design_check_wait", reason="formal_team_required"))
+        task = await _require_design_check(c, task)
+        author = await design_checks.author(c, task)
+        basis = design_checks.current(task)
+        prior = task["documents"]["design_check"]
+        try:
+            grant = design_checks.scope(settings, task, (row or {}).get('config_sha256'))
+            if prior.get('scope') and not grant:
+                raise ValueError('missing scope')
+        except (OSError, ValueError):
+            return await _park_handoff(c, task, t("mx.design_check_wait", reason="scope_not_current"))
+        recovery = selection.get("recovery_evidence")
+        reason = None
+        if not row or not rules.approval_valid(task, "requirements") or not author or not author["session"]:
+            reason = "reviewer_or_author_unverified"
+        elif (task["documents"].get("stage_draft") or {}).get("role") == "design":
+            reason = "unsubmitted_draft"
+        elif (not grant or selection.get("approved_excerpts")) and not design_checks.approved_text(
+                selection.get("approved_excerpts"), author["body"]):
+            reason = "missing_or_unmatched_excerpts"
+        elif prior.get("basis") == basis and prior.get("state") != "required":
+            # Retry only after an explicit recovery note for a blocked attempt.
+            if not (prior["state"] == "blocked" and run["input"].get("reason") in ("revise", "dependency_update")
+                    and (run["input"].get("text") or "").strip()
+                    and isinstance(recovery, str) and recovery.strip() and len(recovery) <= 512
+                    and recovery in run["input"]["text"] and recovery != prior.get("recovery_evidence")):
+                reason = "already_checked"
+        if reason:
+            await event(c, task["project_id"], "design_check_not_dispatched",
+                        task_id=task["task_id"], run_id=run["run_id"], reason=reason)
+            return await _park_handoff(c, task, t("mx.design_check_wait", reason=reason))
+        independent = {"state": "pending", "basis": basis, "author_run": str(author["run_id"]),
+                 "reviewer": "review", "reviewer_config": row["config_sha256"],
+                 "generation": row["generation"], "source_run": str(run["run_id"])}
+        if grant:
+            contract = await one(c, """SELECT run_id FROM core.runs WHERE project_id=%s AND task_id=%s
+                AND run_type='pm_turn' AND status='succeeded'
+                AND input->'stage_assignment'->>'role_id'='requirements'
+                AND result->>'outcome'='completed' AND result->'report'->>'sha256'=%s""",
+                (task['project_id'], task['task_id'], basis['task_contract']))
+            if not contract:
+                return await _park_handoff(c, task, t("mx.design_check_wait", reason="contract_unverified"))
+            independent.update(scope=grant, authors={'requirements':str(contract['run_id']),
+                                                       'design':str(author['run_id'])})
+        if prior.get("state") == "blocked" and prior.get("basis") == basis:
+            independent["recovery_evidence"] = recovery
+        task = await _update(c, task, documents={**task["documents"], "design_check": independent})
     if not row:
         if task is not None:
             evidence = {'role_id': selection.get('role_id'), 'outcome': 'unavailable'}
+            inputs = run["input"]
+            if inputs.get("pm_questions"):
+                inputs = _staff_handover(inputs, question_ids, f"{selection.get('role_id')}: {brief.strip()}")
             await enqueue(c, run['project_id'], 'supervisor', 'evaluate',
-                          {**run['input'], 'consulted_role': evidence}, task=task)
+                          {**inputs, 'consulted_role': evidence}, task=task)
             return
         raise InvalidResult('Selected specialist is unavailable for this consultation')
     source = {k:run['input'][k] for k in ('message_id','context_task_id') if k in run['input']}
     check = {**row, 'source': source, 'work_id': 'question:'+str(run['run_id']),
              'shared_question': brief.strip(), 'source_run': str(run['run_id'])}
+    if question_ids:
+        check["pm_question_ids"] = question_ids
+        check["question_routes"] = [row for row in run["input"]["question_routes"]
+                                    if row["covers"][0] in question_ids]
+        check["shared_question"] += "\nPM question IDs: " + ", ".join(question_ids)
+    if independent:
+        check["design_check"] = independent
+        if selection.get("approved_excerpts"):
+            check["shared_question"] += "\nApproved review material (evidence only):\n" + selection["approved_excerpts"]
     if task is not None:
         from assistant_kernel.core import stage_roles
         check['stage_basis'] = {**stage_roles.basis(task), 'stage': task['stage'],
@@ -1144,7 +2130,7 @@ async def _consult_result(c, run, result, *, settings=None) -> None:
             if not await _queue_handoff(c, run, message, result["route"], result["reply"], settings=settings):
                 result = {**result, "reply": t("mx.handoff_disabled")}
         elif "routing" in (result.get("_capabilities") or ()):
-            link = {"link_message": str(await _route(c, run["project_id"], message, result["route"]))}
+            link = {"link_message": str(await _route(c, run["project_id"], message, result["route"], settings=settings))}
     await notify(c, run["project_id"], "supervisor", result["reply"], chat=chat, **link)
     await _record_profile(c, run, message, result.get("profile_observations"))
     if result.get("propose_new_task"):
@@ -1230,6 +2216,8 @@ async def _record_profile(c, run, message, items) -> None:
     recorded here, appended to knowledge/user-profile.md by vault_sync, and the user is told what was noted."""
     if not isinstance(items, list):
         return
+    if await one(c, "SELECT 1 FROM core.task_events WHERE run_id=%s AND kind='profile_observed'",(run['run_id'],)):
+        return
     notes = [str(i).strip()[:PROFILE_ITEM_CHARS] for i in items if str(i or "").strip()][:PROFILE_ITEMS]
     if not notes:
         return
@@ -1286,7 +2274,7 @@ async def _triage_result(c, run, result, *, settings=None) -> None:
         await consult(c, project_id, message)
         return
     if run["input"].get("context_task_id"):
-        return await _busy_triage_result(c, run, result, message, chat, reply)
+        return await _busy_triage_result(c, run, result, message, chat, reply, settings=settings)
     if decision == "chat":
         if not reply:
             raise InvalidResult("chat needs a reply")
@@ -1316,7 +2304,7 @@ async def _triage_result(c, run, result, *, settings=None) -> None:
             return
         if kind == "delivery" and active and active["kind"] == "delivery":
             # Another message started a task while this one was being triaged: it is a supplement to that task.
-            await user_input(c, project_id, message)
+            await user_input(c, project_id, message, settings=settings)
             await notify(c, project_id, "pm", t("mx.attached"), chat=chat)
             await event(c, project_id, "triaged", decision="attached", message_id=message["message_id"])
             return
@@ -1339,7 +2327,7 @@ async def _triage_result(c, run, result, *, settings=None) -> None:
                 reply = t("mx.handoff_disabled")
             await notify(c, project_id, "pm", reply or t("mx.handoff_review"), chat=chat)
         else:
-            handoff = await _route(c, project_id, message, result["route"])
+            handoff = await _route(c, project_id, message, result["route"], settings=settings)
             await notify(c, project_id, "pm", reply or t("mx.routed"), chat=chat,
                          link_message=str(handoff))
     else:
@@ -1350,7 +2338,7 @@ async def _triage_result(c, run, result, *, settings=None) -> None:
 BUSY_DECISIONS = ("chat", "supplement", "new_work")
 
 
-async def _busy_triage_result(c, run, result, message, chat, reply: str) -> None:
+async def _busy_triage_result(c, run, result, message, chat, reply: str, *, settings) -> None:
     """A message triaged while the project's task was busy (daily operations): chat → answered and left alone;
     supplement → input of that task; new_work → a "new task?" card that queues behind it. When that task is no
     longer the active one, the message is routed again by the project's current state (never attached to a task that
@@ -1373,10 +2361,10 @@ async def _busy_triage_result(c, run, result, message, chat, reply: str) -> None
     if message["task_id"] is not None or not active or str(active["task_id"]) != run["input"]["context_task_id"]:
         await event(c, project_id, "triaged", decision="rerouted", message_id=message["message_id"])
         if message["task_id"] is None:
-            await user_input(c, project_id, message)
+            await user_input(c, project_id, message, settings=settings)
         return
     if decision == "supplement":
-        await _attach(c, project_id, message, active, late=True)
+        await _attach(c, project_id, message, active, late=True, settings=settings)
         await notify(c, project_id, "pm", reply or t("mx.attached"), chat=chat, task_id=active["task_id"])
     elif result.get("execution_mode") == "operation" and await operation_enabled(c, project_id):
         task = await _task_from_message(c, project_id, message, goal=proposal["goal"], execution_mode="operation")
@@ -1446,7 +2434,7 @@ async def _queue_handoff(c, run, message: dict[str, Any], route: dict[str, Any],
     return True
 
 
-async def _route(c, source: str, message: dict[str, Any], route: dict[str, Any], *, approved=False):
+async def _route(c, source: str, message: dict[str, Any], route: dict[str, Any], *, approved=False, settings=None):
     """Hand one explicit request to a target role; the target keeps task ownership."""
     if not approved and await _is_chief_of_staff(c, source):
         raise InvalidResult("CoS handoff requires approval, not legacy routing")
@@ -1465,7 +2453,7 @@ async def _route(c, source: str, message: dict[str, Any], route: dict[str, Any],
     if target_role == "supervisor":
         await consult(c, target, inbound)
     else:
-        await user_input(c, target, inbound)
+        await user_input(c, target, inbound, settings=settings)
     await event(c, source, "routed", target=target, target_role=target_role,
                 message_id=message["message_id"], initial_prompt=True, one_time=True)
     return note
@@ -1520,15 +2508,20 @@ async def _job_result(c, run, result) -> bool | None:
     if spec.get('type') == 'agent' and result.get('outcome') == 'needs_pm':
         pid, rid = run['project_id'], str(run['run_id'])
         question = result['question']
-        stage = 'superseded' if stale else 'awaiting_answer'
+        internal = result.get("handoff") == "internal" and not result.get("credential_request")
+        stage = 'superseded' if stale else ('dependency' if internal else 'awaiting_answer')
         await c.execute("""UPDATE core.runs SET status='handed_off', result=result || %s
                            WHERE run_id=%s""", (Jsonb({'handoff_state': stage}), rid))
-        await _job_observation(c, run, job_id, 'info', status='handed_off', handoff_state=stage,
+        await _job_observation(c, run, job_id, 'warning' if internal and not stale else 'info',
+                               status='handed_off', handoff_state=stage,
                                planned_at=run['input']['planned_at'], summary=question[:500], attempt=run['attempt'])
         if stale:
             return False
         await c.execute("""UPDATE core.jobs SET last_at=now(), last_status='handed_off', last_message=%s
                            WHERE project_id=%s AND job_id=%s""", (question[:500], pid, job_id))
+        if internal:
+            # Leave a job observation for authorized review. A dependency is not a user-created task.
+            return
         await cards.add_item(c, pid, cards.new_item(target_kind='consultation', target_id=rid, kind='questions',
             origin='supervisor', deliver_to='supervisor', content={'product_run': rid,
             'message': t('mx.product_question', job=job_id, planned=run['input']['planned_at']),
@@ -1648,6 +2641,8 @@ async def on_exhausted(c, run: dict[str, Any]) -> None:
         return await _job_exhausted(c, run)
     if run["purpose"] in ("review_input", "consult", "observe") or run["run_type"] == "triage":
         await event(c, run["project_id"], "side_run_failed", task_id=run["task_id"], run_id=run["run_id"])
+        if run['input'].get('memory_only'):
+            return
         reason = str((run.get("error") or {}).get("message", ""))[:200]
         if run["purpose"] == "consult":   # tell the user instead of failing silently
             await notify(c, run["project_id"], "supervisor", t("mx.consult_failed", reason=reason))
@@ -1665,18 +2660,120 @@ async def on_exhausted(c, run: dict[str, Any]) -> None:
     task = await load_task(c, run["task_id"])
     if not is_cursor(task, run):
         return
-    if run["run_type"] == "supervisor" and run["input"].get("reason") == "pm_questions":
-        await to_awaiting(c, task, _raw_pm_questions(task, run["input"]["pm_questions"]))
+    if run["run_type"] == "supervisor" and run["input"].get("reason") == "stage_handoff":
+        await _park_handoff(c, task, run["input"].get("internal_request"))
+        return
+    if (run["run_type"] == "supervisor" and run["input"].get("pm_questions")
+            and str((run.get("error") or {}).get("message", "")).startswith("Question routing:")):
+        item = _supervisor_item(task, {}, {"decision": "wait_for_receipt", "receipt_kind": "internal",
+                    "condition": t("mx.internal_wait")})
+        item["content"]["question_batch"] = {
+            k: run["input"][k] for k in ("pm_questions", "private_questions", "staff_question_ids",
+                                        "staff_assignment", "consulted_role", "question_routes") if k in run["input"]}
+        item["content"]["question_batch"]["routing_error"] = run["error"]["message"]
+        await to_awaiting(c, task, item)
+    elif run["run_type"] == "supervisor" and run["input"].get("reason") == "pm_questions":
+        await to_awaiting(c, task, _raw_pm_questions(task, run["input"]["pm_questions"] +
+                                                    run["input"].get("private_questions", [])))
     elif run["run_type"] == "publish":
         await to_awaiting(c, task, _decision(task, "reconcile", t("mx.publish_broken")))
     else:
         await to_awaiting(c, task, _decision(
             task, "run_failed", t("mx.run_failed", run_type=run["run_type"],
                                    error=(run.get("error") or {}).get("message", "")),
-            run_type=run["run_type"], run_input=run["input"]))
+            run_type=run["run_type"], run_input=run["input"],
+            **({"failed_run": str(run["run_id"])} if run["run_type"] == "validation" else {})))
 
 
 # ---------------------------------------------------------------- card actions
+
+
+async def resume_background_receipt(c, project_id, task_id, observed, manifest, *, settings=None):
+    """Only a matching technical wait can return to evaluation. Caller holds the project lock."""
+    task = await load_task(c, task_id)
+    if not task or task["project_id"] != project_id or task["state"] != "awaiting_user":
+        return False
+    item = cards.task_item(await cards.open_card(c, project_id), task_id)
+    if not cards.dependency(item) or item != observed:
+        return False
+    if task["stage"] == "release":
+        from assistant_kernel.core.executors.delivery import require_publication_stopped
+        await require_publication_stopped(c, settings, task)
+    if not cards.internal_wait(item):
+        verified = await _current_validation(c, task, item, settings=settings)
+        if not verified:
+            return False
+        await cards.take_item(c, project_id, item["item_id"])
+        await cards.clear_task_extras(c, project_id, task_id)
+        await to_supervising(c, task, "validation_passed", validation_run_id=str(verified))
+        return True
+    if not manifest or not await _receipt_allowed(c, project_id, settings):
+        return False
+    uri, digest = manifest
+    req = item["content"]["receipt_requirement"]
+    # Legacy internal waits carry a design basis but no bundle. They can only signal fresh
+    # results at the default handoff path. A notification still requires content verification.
+    if "basis" not in req or not await _receipt_current(c, task, req, item_id=item["item_id"]):
+        return False
+    key = await _new_dependency_note(c, task, item, "", manifest=digest)
+    if not key:
+        return False
+    await cards.take_item(c, project_id, item["item_id"])
+    await cards.clear_task_extras(c, project_id, task_id)
+    await to_supervising(c, task, "dependency_update", condition=item["content"]["message"],
+                         **item["content"].get("question_batch", {}), producer_manifest={"uri": uri, "sha256": digest}, receipt_requirement=req, receipt_key=key,
+                         wait_since=item["content"].get("wait_since", item["created_at"]))
+    return True
+
+
+async def _new_dependency_note(c, task, item, text, *, images=(), manifest=None):
+    import hashlib, json
+    req = item["content"].get("receipt_requirement") or {}
+    project_id = task["project_id"]
+    # The caller has already proved the legacy binding. Use the same key
+    # as the next wait, which will carry an explicit bundle.
+    bundle = req.get("bundle_sha", (task["documents"].get("implementation_report") or {}).get("bundle_sha"))
+    basis = str(sorted(req.get("basis", design_checks.current(task)).items())) + str(bundle or "")
+    normalized = " ".join(text.split())
+    # Keep existing text fingerprints. A typed image event cannot alias a literal text caption.
+    data = (normalized + basis).encode()
+    if manifest is not None:
+        data = b"\0receipt-manifest\0" + (manifest + basis).encode()
+    elif images:
+        digests = sorted({ref["sha256"] for ref in images})
+        data = b"\0pm-images\0" + json.dumps([normalized, digests, basis], separators=(",", ":")).encode()
+    key = hashlib.sha256(data).hexdigest()
+    tid = item["target"]["id"]
+    caption = f"manifest {manifest}" if manifest is not None else normalized
+    check_legacy = not images and caption.startswith("manifest ")
+    if (manifest is not None or not check_legacy) and await one(c, """SELECT 1 FROM core.task_events
+            WHERE project_id=%s AND task_id=%s AND kind='internal_evidence' AND payload->>'key'=%s LIMIT 1""",
+            (project_id, tid, key)):
+        return False
+    # The old manifest key was indistinguishable from a literal PM caption.
+    # Match the source of its original enqueue, not the shape of the caption.
+    if check_legacy:
+        legacy = hashlib.sha256((caption + basis).encode()).hexdigest()
+        prior = await all_rows(c, """SELECT e.payload->>'source' AS source, r.input
+            FROM core.task_events e LEFT JOIN core.runs r ON r.project_id=e.project_id
+              AND r.task_id=e.task_id AND r.created_at=e.created_at AND r.run_type='supervisor'
+              AND r.input->>'reason'='dependency_update'
+            WHERE e.project_id=%s AND e.task_id=%s AND e.kind='internal_evidence'
+              AND e.payload->>'key'=%s""", (project_id, tid, legacy))
+        for row in prior:
+            original = row["input"] or {}
+            producer = original.get("producer_manifest")
+            if row["source"] == "text" or (not producer and original.get("text")):
+                if manifest is None:
+                    return False
+            elif not producer or producer.get("sha256") != caption.removeprefix("manifest "):
+                return False
+            elif manifest is not None:
+                return False
+    await event(c, project_id, "internal_evidence", task_id=tid, key=key,
+                source="manifest" if manifest is not None else "image" if images else "text")
+    return key
+
 
 async def on_action(c, project_id: str, item_id: str, action: str, values: dict[str, Any],
                     source_message_id=None, *, settings=None) -> dict[str, Any]:
@@ -1686,7 +2783,9 @@ async def on_action(c, project_id: str, item_id: str, action: str, values: dict[
         if settings is None:
             raise PermissionError("project access settings are required")
         ProjectAccessService(settings).require_enabled()
-    receipt = action == "revise" and cards.waits_for_external_receipt(item)
+    receipt = action == "revise" and cards.dependency(item)
+    if receipt and not await _receipt_allowed(c, project_id, settings):
+        raise cards.StaleItem()
     if receipt and not str(values.get("text") or "").strip():
         raise ValueError(t("gw.receipt_empty"))
     # Feedback for weekly evolution: what was shown, what the user did and what they wrote.
@@ -1701,45 +2800,56 @@ async def on_action(c, project_id: str, item_id: str, action: str, values: dict[
                     for q in item["content"].get("questions") or [] if isinstance(q, dict)])
     if action in ("submit", "revise"):
         status = t("done.external_receipt") if receipt else t("done." + action)
-        lines = [t("card.history_receipt", item=item_id, status=status)]
-        if action == "submit":
-            answers = values.get("answers") or {}
-            for question in item["content"].get("questions") or []:
-                answer = answers.get(question["id"])
-                if answer is not None:
-                    shown = t("card.history_credential") if question.get("credential") or question.get("model_setup") \
-                        else str(answer)
-                    lines.append(f"{question['text']}\n{shown}")
-        elif values.get("text"):
-            lines.append(values["text"])
-        await notify(c, project_id, "supervisor", "\n\n".join(lines))
+        if action == "submit" and any(_private_question(q) and q["id"] in values.get("answers", {})
+                                      for q in item["content"].get("questions", [])):
+            status += " " + t("card.history_credential")
+        await notify(c, project_id, "supervisor", status)
     if item["target"]["kind"] in ("consultation", "project_access_request"):
         return await _consultation_action(c, project_id, item, action, source_message_id, settings=settings, values=values)
     task = await load_task(c, item["target"]["id"])
     if not task or task["state"] != "awaiting_user":
         raise cards.StaleItem("the task is no longer waiting for this item")
+    if receipt and not await _receipt_current(c, task, item["content"].get("receipt_requirement") or {},
+                                              item_id=item["item_id"]):
+        raise cards.StaleItem()
     from assistant_kernel.core.executors.delivery import require_publication_stopped
     await require_publication_stopped(c, settings, task)
     await cards.clear_task_extras(c, project_id, task["task_id"])
+    if ((action == 'execute' or (action=='approve' and item['content'].get('decision')=='release'))
+            and await one(c,"""SELECT 1 FROM core.task_events WHERE task_id=%s AND kind='memory_entry'
+                AND payload->>'kind'='correction' AND created_at>%s""",
+                (task["task_id"],item["created_at"]))):
+        await event(c,project_id,"correction_recheck",task_id=task["task_id"],item_id=item_id)
+        updated=await to_supervising(c,task,"revise",text=i18n.t("memory.recheck"))
+        return {**updated,'recheck':True}
     handler = {"questions": _questions_action, "next_step": _next_step_action, "decision": _decision_action}
     if item["kind"] == "decision":
         return await _decision_action(c, task, item, action, values, source_message_id, settings=settings)
     if item["kind"] == "next_step":
         return await _next_step_action(c, task, item, action, values, source_message_id, settings=settings)
-    result = await handler[item["kind"]](c, task, item, action, values, source_message_id)
+    result = await handler[item["kind"]](c, task, item, action, values, source_message_id, settings=settings)
     return {**result, "external_receipt": True} if receipt else result
 
 
-async def _questions_action(c, task, item, action, values, source_message_id):
+async def _questions_action(c, task, item, action, values, source_message_id, *, settings=None):
     if action == "stop":
         return await close(c, task, "cancelled", "stopped_by_user")
     if action == "revise":
+        if cards.dependency(item):
+            receipt_key = await _new_dependency_note(c, task, item, values["text"])
+            if not receipt_key:
+                raise ValueError(t("gw.same_evidence"))
+            return await to_supervising(c, task, "dependency_update", text=values["text"],
+                                        **item["content"].get("question_batch", {}),
+                                        condition=item["content"]["message"], receipt_key=receipt_key,
+                                        wait_since=item["content"].get("wait_since", item["created_at"]),
+                                        receipt_requirement=item["content"].get("receipt_requirement") or {})
         # The user would rather say something else than answer: Supervisor re-plans with it.
         if not values.get("text"):
             raise ValueError("please write what you would like instead")
         return await to_supervising(c, task, "revise", text=values["text"],
-                                    unanswered=([item['content']['message']] if item['content'].get('wait_for_receipt')
-                                                else [q['text'] for q in item['content']['questions']]),
+                                    **item["content"].get("question_batch", {}),
+                                    unanswered=[q['text'] for q in item['content']['questions']],
                                     pm_questions_dropped=bool(item["content"].get("pm_questions")))
     if action != "submit":
         raise ValueError("questions accept submit, revise or stop")
@@ -1748,9 +2858,15 @@ async def _questions_action(c, task, item, action, values, source_message_id):
     requirement = item['content'].get('receipt_requirement') or {}
     if waiting and requirement.get('kind') != 'candidate_validation':
         raise ValueError('Use revise to supply external evidence or change scope for this wait.')
-    missing = [q["id"] for q in item["content"]["questions"] if q.get("required", True) and not answers.get(q["id"])]
+    missing = [q["id"] for q in item["content"]["questions"] if q.get("required", True)
+               and not str(answers.get(q["id"]) or "").strip()]
     if missing:
         raise ValueError(f"required questions unanswered: {', '.join(missing)}")
+    for q in item['content']['questions']:
+        options = q.get('options') or []
+        if (q.get('single_choice') is True and len(options) > 1 and not q.get('credential')
+                and str(answers.get(q['id'], '')).strip() == " / ".join(map(str, options))):
+            raise ValueError(t("mx.choose_one"))
     if waiting:
         bundle = requirement.get('bundle_sha')
         docs = task['documents']
@@ -1758,17 +2874,31 @@ async def _questions_action(c, task, item, action, values, source_message_id):
         if (not bundle or bundle != (docs.get('implementation_report') or {}).get('bundle_sha')
                 or validation.get('bundle_sha') != bundle or validation.get('passed') is not True):
             raise ValueError('Current candidate lacks the required passed validation.')
-        evidence = await one(c, '''SELECT run_id FROM core.runs WHERE run_id::text=%s
-            AND project_id=%s AND task_id=%s AND run_type='validation' AND status='succeeded'
-            AND ended_at IS NOT NULL AND input->>'bundle_sha'=%s AND result @> '{"passed":true}'::jsonb''',
-            (str(answers.get('receipt_run', '')).strip(), task['project_id'], task['task_id'], bundle))
-        if not evidence:
+        requested = str(answers.get('receipt_run', '')).strip()
+        if not await _current_validation(c, task, item, requested=requested, settings=settings):
             raise ValueError('A passing validation run for this task and candidate is required.')
     payload = {"questions": item["content"]["questions"], "answers": answers,
                "note": values.get("text", ""), "source_message_id": _str(source_message_id)}
     if operations.active(task) and any(q["id"] == "operation_limit" for q in item["content"]["questions"]):
         task = await _update(c, task, documents={**task["documents"], "operation_budget_start": task["turn_count"]})
     if item["deliver_to"] == "pm":
+        if batch := item["content"].get("question_batch"):
+            fields = {q.get("covers", [q["id"]])[0]: q for q in payload["questions"]}
+            payload["question_routes"] = batch["question_routes"]
+            if evidence := await _resolved_staff(c, task, batch):
+                payload["staff_evidence"] = evidence
+            elif any(row.get("resolved") is True for row in batch["question_routes"]):
+                # A changed assignment must not lose an otherwise valid owner answer.
+                payload["question_routes"] = [{**row, "resolved": False} for row in batch["question_routes"]]
+                payload["staff_evidence_stale"] = True
+            payload["original_answers"] = {key: answers.get(q["id"]) for key, q in fields.items()}
+            payload["note"] = "\n".join(f"[{key}] → {q['id']}" for key, q in fields.items())
+            for row in batch["question_routes"]:
+                key = row["covers"][0]
+                if row["route"] == "user" and key not in fields:
+                    raise ValueError(f"required questions unanswered: {key}")
+                if row["route"] == "uncertain" and not payload["original_answers"].get(key):
+                    payload["note"] += f"\n[{key}] (skipped)"
         payload.update(pm_questions=item["content"].get("pm_questions"), suggested=item["content"].get("suggested"))
         return await to_pm(c, task, {"kind": "answers", **payload})
     return await to_supervising(c, task, "answers", **payload)
@@ -1787,12 +2917,14 @@ async def _next_step_action(c, task, item, action, values, source_message_id, *,
     if action == "revise":
         if not values.get("text"):
             raise ValueError("revise needs the requested change")
-        return await to_supervising(c, task, "revise", text=values["text"], instruction=content["instruction"],
+        return await to_supervising(c, task, "revise", text=values["text"], source_message_id=_str(source_message_id), instruction=content["instruction"],
                                     inferred_intent=content.get("inferred_intent") or [])
     if action == "stop":
         return await close(c, task, "cancelled", "stopped_by_user")
     if action != "execute":
         raise ValueError("next_step accepts execute, revise or stop")
+    if content.get("target_stage") == "build" and await design_checks.build_blocked(c, settings, task):
+        raise cards.StaleItem("design review scope or proof changed")
     if content.get("operation_authority"):
         if content["operation_authority"] != operations.authority(task):
             raise cards.StaleItem("the operation brief changed after this card was shown")
@@ -1834,19 +2966,18 @@ async def _next_step_action(c, task, item, action, values, source_message_id, *,
         assignment = {**assignment, 'files': files}
     known_inputs = [str(message['message_id']) for message in await pending_inputs(c, task['task_id'])]
     result = await to_pm(c, task, {"kind": "instruction", "instruction": content["instruction"],
+                                   "source_item_id": item["item_id"],
                                    **({'role_assignment': {**assignment, 'card': item['item_id'],
                                        'authority': content['operation_authority'], 'known_inputs': content['role_inputs']}} if assignment else {}),
                                    "known_inputs": known_inputs,
                                    "inferred_intent": content.get("inferred_intent") or [],
                                    "note": values.get("text", "")}, stage=content["target_stage"])
-    text = t("card.history_instruction", task=task["task_id"], stage=i18n.stage_name(content["target_stage"]),
-             item=item["item_id"], instruction=content["instruction"])
-    if content.get("inferred_intent"):
-        text += "\n\n" + t("card.inferred") + "\n" + "\n".join(
-            f"- {inference['text']}" + (t("card.basis", basis=inference["basis"]) if inference.get("basis") else "")
-            for inference in content["inferred_intent"])
-    if values.get("text"):
-        text += "\n\n" + values["text"]
+    # The exact instruction and its source are on the PM run. Never copy it to an attachment.
+    choice = (content.get("message") or "").strip()
+    if len(choice) > 200 or choice == content["instruction"] or str(task["task_id"]) in choice:
+        choice = ""
+    text = t("card.history_choice" if choice else "card.history_instruction",
+             stage=i18n.stage_name(content["target_stage"]), choice=choice)
     displayed = await one(c, """SELECT display->'messages'->%s AS reference FROM core.interactions
         WHERE project_id=%s AND display->'messages' ? %s ORDER BY created_at DESC LIMIT 1""",
         (item["item_id"], task["project_id"], item["item_id"]))
@@ -1855,6 +2986,64 @@ async def _next_step_action(c, task, item, action, values, source_message_id, *,
                  **({"card_reference": {key: reference[key] for key in ("channel_id", "message_id")}}
                     if reference else {}))
     return result
+
+
+async def _legacy_failed_validation(c, task, item):
+    """post1 recorded the failure and the displayed card in the same transaction."""
+    rows = await all_rows(c, """SELECT r.run_id, r.input, r.base, r.created_at FROM core.runs r
+        JOIN core.task_events e USING (project_id, task_id)
+        WHERE r.project_id=%s AND r.task_id=%s AND r.run_type='validation' AND r.status='failed'
+          AND e.kind='card_item_shown' AND e.payload->>'item_id'=%s
+          AND e.payload->>'item_kind'='decision' AND e.payload->'content'->>'decision'='run_failed'
+          AND e.payload->'content'->'data'=%s AND e.created_at=r.ended_at""",
+        (task["project_id"], task["task_id"], item["item_id"], Jsonb(item["content"]["data"])))
+    if len(rows) != 1:
+        return None
+    failed = rows[0]
+    if (failed["input"] != item["content"]["data"]["run_input"]
+            or failed["base"].get("state_revision") != task["state_revision"] - 1):
+        return None
+    first = await _legacy_submission(c, task, failed)
+    return str(first["run_id"]) if first else None
+
+
+async def _legacy_retry_source(c, task, retry):
+    """Match the failure, displayed card and approved Retry in their original transactions."""
+    revision = retry["base"]["state_revision"]
+    return await all_rows(c, """SELECT r.run_id, r.input, r.base, r.created_at FROM core.runs r
+            JOIN core.task_events shown USING (project_id, task_id)
+            JOIN core.task_events action USING (project_id, task_id)
+            JOIN core.runs retry USING (project_id, task_id)
+            WHERE r.project_id=%s AND r.task_id=%s AND retry.run_id=%s
+              AND r.run_type='validation' AND r.status='failed' AND r.input=retry.input
+              AND r.base->>'state_revision'=%s AND shown.kind='card_item_shown'
+              AND shown.payload->>'item_kind'='decision' AND shown.created_at=r.ended_at AND shown.payload->'content'->>'decision'='run_failed'
+              AND shown.payload->'content'->'data'->>'run_type'='validation'
+              AND shown.payload->'content'->'data'->'run_input'=r.input
+              AND action.kind='card_action' AND action.payload->>'action'='retry'
+              AND action.payload->>'item_id'=shown.payload->>'item_id'
+              AND action.event_id>shown.event_id AND action.created_at=retry.created_at
+              AND r.ended_at<retry.created_at""",
+            (task["project_id"], task["task_id"], retry["run_id"], str(revision-2)))
+
+
+async def _legacy_submission(c, task, failed):
+    """Walk back to the one validation created by the original PM submission."""
+    while True:
+        revision = failed["base"]["state_revision"]
+        previous = await _legacy_retry_source(c, task, failed)
+        if not previous:
+            # A missing Retry record cannot make the second failure the original
+            # submission. A real submission shares the PM completion transaction.
+            producer = await one(c, """SELECT 1 FROM core.runs pm JOIN core.runs v USING (project_id, task_id)
+                WHERE v.run_id=%s AND pm.run_type='pm_turn' AND pm.status='succeeded'
+                  AND pm.input->>'stage'='build' AND pm.result->>'outcome'='ready_for_validation'
+                  AND pm.ended_at=v.created_at AND pm.base->>'state_revision'=%s""",
+                (failed["run_id"], str(revision-2)))
+            return failed if producer else None
+        if len(previous) != 1 or type(previous[0]["base"].get("state_revision")) is not int:
+            return None
+        failed = previous[0]
 
 
 async def _decision_action(c, task, item, action, values, source_message_id, *, settings=None):
@@ -1894,6 +3083,8 @@ async def _decision_action(c, task, item, action, values, source_message_id, *, 
     if decision in ("complete", "cancel"):
         if action == "reject":
             return await to_supervising(c, task, f"{decision}_rejected", text=note)
+        if note:
+            await project_memory.pending(c,task,source_message_id)
         return await close(c, task, "completed" if decision == "complete" else "cancelled", f"user_{decision}")
     if decision == "followups":
         if action == "reject":
@@ -1971,7 +3162,10 @@ async def _decision_action(c, task, item, action, values, source_message_id, *, 
         if data["run_type"] == "pm_turn":
             return await to_pm(c, task, run_input, stage=run_input["stage"])
         if data["run_type"] == "validation":
-            return await to_validating(c, task)
+            failed = data.get("failed_run")
+            if "failed_run" not in data and "submission" not in run_input:
+                failed = await _legacy_failed_validation(c, task, item)
+            return await to_validating(c, task, retry={**run_input, "failed_run": failed})
         if data["run_type"] == "bootstrap":
             return await to_bootstrapping(c, task, run_input["spec"])
         return await to_supervising(c, task, **run_input)
@@ -2088,7 +3282,7 @@ async def _consultation_action(c, project_id, item, action, source_message_id, *
         if delivered:
             await notify(c, project_id, "supervisor", t("mx.handoff_already_sent"))
             return {}
-        note = await _route(c, project_id, source_message, data, approved=True)
+        note = await _route(c, project_id, source_message, data, approved=True, settings=settings)
         chat = {"channel": source_message["channel"], "chat_id": source_message["chat_id"],
                 "user_id": source_message["user_id"]}
         await notify(c, project_id, source_message["role"],
@@ -2148,7 +3342,7 @@ async def project_switch(c, project_id: str, key: str) -> bool:
     return isinstance(settings, dict) and settings.get(key) is True
 
 
-async def user_input(c, project_id: str, message: dict[str, Any], *, triage: bool = True) -> dict[str, Any]:
+async def user_input(c, project_id: str, message: dict[str, Any], *, triage: bool = True, settings=None) -> dict[str, Any]:
     """PM-channel text: supplements the active task; when the project is idle, triage decides (R2.1). With daily
     operations on, a message that arrives while the active task is busy is triaged against it first."""
     active = await one(c, "SELECT * FROM core.tasks WHERE project_id=%s AND state = ANY(%s) FOR UPDATE",
@@ -2164,11 +3358,11 @@ async def user_input(c, project_id: str, message: dict[str, Any], *, triage: boo
         run = await enqueue(c, project_id, "triage", "default", {"message_id": str(message["message_id"]),
                                                                   "context_task_id": str(active["task_id"])})
         return {"action": "triage", "run_id": str(run["run_id"])}
-    return await _attach(c, project_id, message, active)
+    return await _attach(c, project_id, message, active, settings=settings)
 
 
 async def _attach(c, project_id: str, message: dict[str, Any], active: dict[str, Any], *,
-                  late: bool = False) -> dict[str, Any]:
+                  late: bool = False, settings=None) -> dict[str, Any]:
     """Make the message input of the active task. `late`: it was triaged first, so it may reach a run that started
     after the message was written; the input_attached event lets that run notice it (_newer_input)."""
     await c.execute("UPDATE core.messages SET task_id=%s WHERE message_id=%s",
@@ -2176,8 +3370,25 @@ async def _attach(c, project_id: str, message: dict[str, Any], active: dict[str,
     if late:
         await event(c, project_id, "input_attached", task_id=active["task_id"], message_id=str(message["message_id"]))
     if active["state"] == "awaiting_user":
-        await cards.add_supplement(c, project_id, active["task_id"], message["message_id"])
         item = cards.task_item(await cards.open_card(c, project_id), active["task_id"])
+        if cards.dependency(item):
+            # A PM supplement can carry material or a correction. Re-evaluate once, never approve or execute.
+            text = (message["body"].get("text") or "").strip()
+            images = message["body"].get("images") or []
+            if ((text or images) and settings is not None
+                    and await _receipt_current(c, active, item["content"].get("receipt_requirement") or {},
+                                               item_id=item["item_id"], pm_message=True)
+                    and await _receipt_allowed(c, project_id, settings)
+                    and (key := await _new_dependency_note(c, active, item, text, images=images))):
+                await cards.take_item(c, project_id, item["item_id"])
+                await cards.clear_task_extras(c, project_id, active["task_id"])
+                await to_supervising(c, active, "dependency_update", text=text,
+                                     message_id=str(message["message_id"]), condition=item["content"]["message"],
+                                     wait_since=item["content"].get("wait_since", item["created_at"]),
+                                     receipt_key=key, **item["content"].get("question_batch", {}),
+                                     receipt_requirement=item["content"].get("receipt_requirement") or {})
+            return {"action": "attached", "task_id": str(active["task_id"])}
+        await cards.add_supplement(c, project_id, active["task_id"], message["message_id"])
         pending = await one(c, """SELECT 1 FROM core.runs WHERE task_id=%s AND purpose='review_input'
                                   AND status IN ('queued','running')""", (active["task_id"],))
         if item and not pending:

@@ -6,6 +6,7 @@ answers are kept per task and question id, so they survive upgrades.
 """
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any, Callable
 
@@ -16,10 +17,69 @@ from assistant_kernel.core.db import event, one
 ITEM_KINDS = ("questions", "next_step", "decision")
 
 
+def dependency(item: dict[str, Any] | None) -> bool:
+    """A parked task keeps its cursor, including legacy waits. It owes no human answer."""
+    return bool(item and item["kind"] == "questions" and item["content"].get("wait_for_receipt"))
+
+
+def actionable(card: dict[str, Any] | None) -> list[dict[str, Any]]:
+    return [item for item in (card or {}).get("items", []) if not dependency(item)]
+
+
+def text_answer(card, channel_id, reference_id, text):
+    """Match a displayed, immutable question item. No free-text approval or secret forms."""
+    items = actionable(card)
+    quoted = reference_id is not None
+    prefix = re.match(r"^(?:答复|回答|answer|reply)\s*[:：]\s*", text.strip(), re.I)
+    raw = text.strip()[prefix.end():].strip() if prefix else text.strip()
+    if not quoted and len(items) != 1:
+        return None
+    shown = ((card or {}).get("display") or {}).get("messages", {})
+    candidates = [i for i in items if (where := shown.get(i["item_id"]))
+                  and where.get("channel_id") == channel_id and where.get("message_id")
+                  and (not quoted or where["message_id"] == reference_id)]
+    if len(candidates) != 1:
+        return None
+    item = candidates[0]
+    content = item["content"]
+    qs = content.get("questions", [])
+    if (item["kind"] != "questions" or item["target"]["kind"] != "task" or not qs
+            or content.get("model_setup_only") or content.get("wait_for_receipt")
+            or any("credential" in q or "model_setup" in q or q.get("id") == "operation_limit"
+                   or q.get("handoff") in ("internal", "design_review") for q in qs)):
+        return None
+    if not quoted and (len(qs) != 1 or not (prefix or raw in (qs[0].get("options") or []))):
+        return None
+    if not raw or raw.casefold().strip("。.!！") in {"好的", "好", "确认", "批准", "ok", "okay", "approve"}:
+        return None
+    if len(qs) == 1:
+        answers = {qs[0]["id"]: raw}
+    else:
+        # One numbered answer per line. An incomplete reply only updates the existing draft.
+        answers = {}
+        for line in raw.splitlines():
+            match = re.fullmatch(r"\s*([1-9][0-9]{0,2})[.、:：)]\s*(.+)", line)
+            if not match or int(match[1]) > len(qs):
+                return None
+            key = qs[int(match[1]) - 1]["id"]
+            if key in answers or not match[2].strip():
+                return None
+            answers[key] = match[2].strip()
+    if any(q.get("single_choice") and q.get("options") and q["id"] in answers
+           and answers[q["id"]] not in q["options"] for q in qs):
+        return None
+    return item, answers
+
+
 def waits_for_external_receipt(item: dict[str, Any]) -> bool:
     content = item["content"]
-    return (item["kind"] == "questions" and bool(content.get("wait_for_receipt"))
-            and (content.get("receipt_requirement") or {}).get("kind", "external") == "external")
+    return dependency(item) and (content.get("receipt_requirement") or {}).get("kind", "external") in (
+        "external", "internal")
+
+
+def internal_wait(item):
+    return bool(item and waits_for_external_receipt(item)
+                and (item["content"].get("receipt_requirement") or {}).get("kind") == "internal")
 
 
 class StaleItem(Exception):

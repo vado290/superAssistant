@@ -203,7 +203,9 @@ class Dispatcher:
     async def maintain(self) -> None:
         """Periodic upkeep; each step on its own, so one broken step cannot stop the others or the claiming."""
         settings = self.services.get("settings")
-        steps = [("recover", self.kernel.recover_expired), ("idle_tasks", self.kernel.expire_idle_tasks)]
+        from assistant_kernel.core import project_memory
+        steps = [("recover", self.kernel.recover_expired), ("cursor_check", self.kernel.check_missing_cursors),
+                 ("idle_tasks", self.kernel.expire_idle_tasks), ("followups", lambda: project_memory.schedule(self.kernel))]
         if self.weekly_evolution:
             steps.append(("evolution", self.kernel.schedule_evolution))
         if settings is not None:

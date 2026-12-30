@@ -9,6 +9,26 @@ from assistant_kernel.core.gateway.discord_app import CoreButton, CoreDiscordCli
 ITEM = "0f8c1b2e-1111-4222-8333-944455556666"
 
 
+async def test_message_passes_reply_reference_only_for_actual_replies(kernel):
+    import discord
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    client = CoreDiscordClient(kernel, GatewayConfig("1", frozenset({"4"}), {"p1":ProjectChannels("p1","2","3")}))
+    client.service.on_message = AsyncMock()
+    message = SimpleNamespace(guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=3),
+        author=SimpleNamespace(id=4,bot=False), content="Paris", attachments=[], id=10,
+        reference=SimpleNamespace(message_id=8, channel_id=3, guild_id=1), type=discord.MessageType.reply)
+    try:
+        await client.on_message(message)
+        assert client.service.on_message.await_args.kwargs["reference"] == {
+            "message_id":"8","channel_id":"3","guild_id":"1"}
+        message.type = discord.MessageType.default
+        await client.on_message(message)
+        assert client.service.on_message.await_args.kwargs["reference"] is None
+    finally:
+        await client.close()
+
+
 async def test_buttons_and_modals_build_offline(kernel):
     client = CoreDiscordClient(kernel, GatewayConfig("1", frozenset(), {"p1": ProjectChannels("p1", "2", "3")}))
     view = DiscordTransport._view([{"custom_id": f"core:{ITEM}:execute", "label": "执行", "style": "success"},

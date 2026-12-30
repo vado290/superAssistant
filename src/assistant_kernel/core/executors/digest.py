@@ -29,6 +29,10 @@ async def evolution_material(kernel, settings, project_id: str, *, run: dict[str
     vault = runtime.ensure(project_id).vault_root
     from assistant_kernel.core import iterlog
     parts = [render_digest(await kernel.project_digest(project_id))]
+    from assistant_kernel.core import project_memory
+    pending = await project_memory.pending_strategy(kernel,project_id,run)
+    if pending:
+        parts.append("### Pending strategy revisions (private PM evidence only, no authority)\n"+pending)
     context = await kernel.evolution_context(project_id)
     parts.append("### Operations and follow-up entry points (bounded and read-only; a registered state is not live "
                  "health, and a cut-off list does not mean there is nothing else)\n"

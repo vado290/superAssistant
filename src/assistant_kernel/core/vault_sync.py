@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,8 @@ def _today() -> str:
 
 async def sync_vaults(kernel, settings) -> dict[str, int]:
     done = {}
-    for name, step in (("archived", _archive_backgrounds), ("unapproved", _archive_unapproved),
+    for name, step in (("internal_receipts", _sync_internal_receipts),
+                       ("archived", _archive_backgrounds), ("unapproved", _archive_unapproved),
                        ("profile", _apply_profile_observations), ("seed_shared", _seed_shared), ("shared", _apply_shared),
                        ("role_archives", _sync_role_archives), ("worktrees", _remove_worktrees), ("templates", _sync_templates), ("imported", _import_commits),
                        ("push", _push_repositories)):
@@ -57,6 +59,68 @@ async def sync_vaults(kernel, settings) -> dict[str, int]:
             log.exception("vault sync step %s failed", name)
             done[name] = 0
     return done
+
+
+def _internal_manifest(settings, project_id, tid, item):
+    """Read one bounded checksum list in this task. No directory walk or producer text in prompts."""
+    req = item["content"]["receipt_requirement"]
+    uri = req.get("receipt_manifest") or "workspace://run_work/handoff/SHA256SUMS.txt"
+    if not isinstance(uri, str) or len(uri) > 300 or not re.fullmatch(
+            r"workspace://run_work/(?:[\w-][\w.-]*/)+SHA256SUMS\.txt", uri):
+        return None
+    try:
+        vault = ProjectRuntimeManager(settings.data_root).describe(project_id).vault_root
+        path = vault / "runs" / str(tid) / "work" / uri.removeprefix("workspace://run_work/")
+        if path.resolve(strict=True) != path or not path.is_file():
+            return None
+        info = path.stat()
+        if info.st_nlink != 1 or info.st_size > 65536:
+            return None
+        since = item["content"].get("wait_since", item["created_at"])
+        if not req.get("receipt_manifest") and info.st_mtime <= datetime.fromisoformat(since).timestamp():
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(65537)
+        if len(data) != info.st_size or not data or not all(
+                re.fullmatch(rb"[A-Fa-f0-9]{64} [ *].+", line) for line in data.splitlines()):
+            return None
+        return uri, hashlib.sha256(data).hexdigest()
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+async def _sync_internal_receipts(kernel, settings):
+    from assistant_kernel.core import cards, machine
+    from assistant_kernel.core.db import lock_project, one
+
+    async with kernel.db.tx() as c:
+        rows = await all_rows(c, """SELECT t.project_id, t.task_id, i.items
+            FROM core.tasks t JOIN core.interactions i USING (project_id)
+            JOIN core.projects p USING (project_id) JOIN core.project_lifecycle l USING (project_id)
+            WHERE t.state='awaiting_user' AND i.status='open' AND p.status='active'
+              AND l.lifecycle_state='ready' AND (
+                i.items @> '[{"content":{"receipt_requirement":{"kind":"internal"}}}]' OR
+                i.items @> '[{"content":{"receipt_requirement":{"kind":"candidate_validation"}}}]')""")
+    count = 0
+    for row in rows:
+        pid, tid = row["project_id"], row["task_id"]
+        item = cards.task_item(row, tid)
+        match = None
+        if cards.internal_wait(item):
+            match = await asyncio.to_thread(_internal_manifest, settings, pid, tid, item)
+            if not match:
+                continue
+        elif not cards.dependency(item) or (item["content"].get("receipt_requirement") or {}).get("kind") != "candidate_validation":
+            continue
+        try:
+            async with kernel.db.tx() as c:
+                await lock_project(c, pid)
+                if await one(c, """SELECT 1 FROM core.projects JOIN core.project_lifecycle USING(project_id)
+                                  WHERE project_id=%s AND status='active' AND lifecycle_state='ready'""", (pid,)):
+                    count += int(await machine.resume_background_receipt(c, pid, tid, item, match, settings=settings))
+        except Exception:
+            log.exception("internal receipt check failed for task %s", tid)
+    return count
 
 
 def _commit(vault: Path, paths: list[str], message: str) -> None:

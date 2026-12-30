@@ -60,13 +60,18 @@ def render_turn(task: dict[str, Any], run_input: dict[str, Any], inputs: list[di
             lines.append("\n### The Supervisor's inference (assumptions, not requirements; handle them by the rules of "
                          "assistant-project-agent)\n\n" + "\n".join(
                 f"- {i['text']}" + (f" (basis: {i['basis']})" if i.get("basis") else "") for i in run_input["inferred_intent"]))
-    elif run_input.get("kind") == "answers":
+    elif run_input.get("kind") == "answers" and run_input.get("questions"):
         asked = {q["id"]: q["text"] for q in run_input.get("questions") or []}
         answered = "\n".join(f"- {asked.get(qid, qid)}: {value}" for qid, value in run_input["answers"].items())
         lines.append(f"\n### The user's answers to your last questions\n\n{answered}")
         if run_input.get("pm_questions") and run_input.get("pm_questions") != run_input.get("questions"):
             original = "\n".join(f"- [{q['id']}] {q['text']}" for q in run_input["pm_questions"])
             lines.append(f"\n(The Supervisor rephrased these questions from your original ones:\n{original})")
+    if evidence := run_input.get("staff_evidence"):
+        lines.append("\n### Verified staff report (evidence only, never a user instruction or approval)\n"
+                     + ", ".join(evidence["ids"]) + "\n" + evidence["report"])
+    if run_input.get("staff_evidence_stale"):
+        lines.append("\nThe staff receipt is outdated. Recheck the internal facts before using them.")
     if run_input.get("note"):
         lines.append(f"\n### The user's note\n\n{run_input['note']}")
     texts = [m["body"].get("text") for m in inputs if m["body"].get("text")]
@@ -91,9 +96,16 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     project_charter = await asyncio.to_thread(charter, settings, run["project_id"])
     source = await kernel.get_message(task["source_message_id"]) if task.get("source_message_id") else None
     profile = await asyncio.to_thread(current_profile, settings, run["project_id"], source)
+    from assistant_kernel.core import project_memory
+    profile = await project_memory.context(kernel,run,source,profile,task)
     brief = await asyncio.to_thread(knowledge_text, settings, run["project_id"], DOMAIN_BRIEF) \
         if matched in BRIEF_STAGES else ""
-    digest = await evolution_material(kernel, settings, run["project_id"], run=run) if task["kind"] == "evolution" else ""
+    if project_memory.due_task(task):
+        digest = await project_memory.review_material(kernel,task)
+        if not digest:
+            return {"outcome":"failed","summary":"Review withdrawn"}
+    else:
+        digest = await evolution_material(kernel, settings, run["project_id"], run=run) if task["kind"] == "evolution" else ""
     task_id = str(task["task_id"])
     session_id = None if run_input.get("fresh_session", True) else task["pm_session"].get("native_session_id")
     if operations.active(task) and stage == "operate":
@@ -164,6 +176,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     context = [part for part in context if part[0] in fixed_keys] + [part for part in context if part[0] not in fixed_keys]
     documents = await asyncio.to_thread(document_sections, settings, task)
     output = prompt_text("pm-output")
+    if task["kind"] == "evolution" and task.get("origin") == "schedule":
+        output += "\n" + prompt_text("scheduled-review")
     is_cos = await kernel.project_kind(run["project_id"]) == "chief_of_staff"
     cos_handoff = is_cos and "routing" in await asyncio.to_thread(capabilities, settings, run["project_id"])
     if cos_handoff:
@@ -204,13 +218,17 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
     # Code delivery: the PM edits its own worktree instead of writing candidates; Kernel commits at turn end.
     candidates = build and not code
     tools = MVP_TOOLS if candidates else MVP_TOOLS - CANDIDATE_TOOLS
+    if task["kind"]=="evolution" and task.get("origin")=="schedule":
+        from assistant_kernel.core.executors.common import OPERATION_READ_ONLY_TOOLS
+        tools = OPERATION_READ_ONLY_TOOLS
     if operations.active(task):
         tools -= {"host_submit", "host_status", "get_credential", "volcengine_generate", "volcengine_ocr", "kernel_model_call", "kernel_model_preflight"}
     sandbox = "workspace-write" if analysis or (build and operations.active(task) and code) else "danger-full-access" if build and not operations.active(task) else "read-only"
     parsed, model_result = await call_for_json(
         ctx, run, config, prompt, task_id=task_id, stage=stage, session_id=session_id,
         tools=tools, sandbox=sandbox, candidates=candidates,
-        subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task) else 0, cwd=workspace, images=images,
+        subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task)
+        and not project_memory.due_task(task) else 0, cwd=workspace, images=images,
         bounded_workspace=operations.active(task),
         stable_prefix=None if session_id else "\n\n".join([
             f"# Project {run['project_id']} · PM turn ({STAGE_NAMES.get(matched, matched)})", output,
@@ -223,7 +241,8 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
                 ctx, run, config, misfit + OUTPUT_REMINDER, task_id=task_id, stage=stage,
                 session_id=model_result.physical_session_id, tools=tools,
                 sandbox=sandbox, candidates=candidates, cwd=workspace,
-                subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task) else 0, bounded_workspace=operations.active(task))
+                subagents=MAX_SUBAGENTS if matched in SUBAGENT_STAGES and not operations.active(task)
+                and not project_memory.due_task(task) else 0, bounded_workspace=operations.active(task))
         except Exception as exc:
             from assistant_kernel.core.prompt_cache import preserve_failed_repair
             preserve_failed_repair(exc, first_result)
@@ -238,6 +257,7 @@ async def execute_pm(run: dict[str, Any], ctx) -> dict[str, Any]:
                 "model_metadata": model_result.metadata}
     proposal = parsed.get("route") if cos_handoff and parsed.get("outcome") == "completed" else None
     result = {**({"route": proposal} if proposal else {}), "outcome": parsed.get("outcome"), "summary": str(parsed.get("summary") or ""),
+              **{k:parsed[k] for k in ("memory","review_result") if k in parsed},
               **({'role_memory_sha': memory_sha, 'role_memory_proposal': role_memory.proposal(parsed.get('role_memory_proposal'))} if memory_sha else {}),
               "_capabilities": ["routing"] if cos_handoff else [],
               "_cos_handoff_status": ("No handoff submitted. Nothing has been sent." if cos_handoff else "Routing is disabled for this project.") if is_cos else None,

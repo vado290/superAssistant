@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from stat import S_ISREG
 
+from assistant_kernel.core import cards, i18n
 from assistant_kernel.core.db import all_rows
 
 
@@ -93,7 +94,7 @@ async def rows(kernel, projects, watching=(), *, latest=False):
     predicate = '' if latest else "AND (r.status IN ('running','reconciling') AND r.started_at < now()-interval '15 seconds' OR r.run_id=ANY(%s::uuid[]))"
     params = (list(projects),) if latest else (list(projects), list(watching))
     async with kernel.db.tx() as conn:
-        return await all_rows(conn, f'''SELECT r.project_id,r.run_id,r.run_type,r.attempt,r.status,r.started_at,r.ended_at,
+        return await all_rows(conn, f'''SELECT r.project_id,r.task_id,r.run_id,r.run_type,r.attempt,r.status,r.started_at,r.ended_at,
             t.state AS task_state FROM core.runs r LEFT JOIN core.tasks t ON t.task_id=r.task_id AND t.project_id=r.project_id
             WHERE r.project_id=ANY(%s) {predicate} ORDER BY r.created_at DESC {'LIMIT 5' if latest else ''}''', params)
 
@@ -110,14 +111,18 @@ async def detail_text(kernel, project, run_id):
 async def describe(kernel, row, supervisor_channel):
     events = await asyncio.to_thread(trace_tail, kernel.settings.data_root, row)
     start, end = row['started_at'], row['ended_at']
-    text = f"{ROLES.get(row['run_type'], 'Kernel')} · {STATES.get(row['status'], '状态未知')} · `{str(row['run_id'])[:8]}`"
+    text = f"{ROLES.get(row['run_type'], 'Kernel')} · {STATES.get(row['status'], '状态未知')}"
     if start:
         text += f'\n开始 <t:{int(start.timestamp())}:T>'
     if end:
         text += f' · 结束 <t:{int(end.timestamp())}:T>'
     if start and not end:
         text += f' · <t:{int(start.timestamp())}:R>'
-    text += '\n最近可见活动：' + (' → '.join(events) if events else '暂无可展示事件')
-    if row['task_state'] == 'awaiting_user':
-        text += f'\n任务正在等你处理 → <#{supervisor_channel}>'
+    if events and not end:
+        text += '\n' + events[-1]
+    if row['task_state'] == 'awaiting_user' and row.get('task_id'):
+        item = cards.task_item(await kernel.card(row['project_id']), row['task_id'])
+        if not item or cards.dependency(item):
+            return text
+        text += "\n" + i18n.t("gw.activity_action", channel=supervisor_channel)
     return text

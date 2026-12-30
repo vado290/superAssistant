@@ -29,8 +29,36 @@ The Kernel runs every project of the personal super assistant. A project has a v
    current stage in full. Native discovery disables unselected project skills and bundled home skills; an explicit
    on-demand index uses the same selected set. Code-delivery build / review run in the
    task worktree and get Kernel's on-demand skill list instead.
-9. **A task waiting 7 days for the user ends on its own** (`Kernel.expire_idle_tasks`), so it never blocks the
+9. **A task waiting for an owner decision for 7 days without user activity expires** (`Kernel.expire_idle_tasks`), so it never blocks the
    project's next task.
+
+## Human decisions and technical dependencies
+
+A task may keep its only cursor on a background dependency. This is an internal item on the existing
+project interaction, including old external waits and candidate-validation waits. No new state or worker
+is implied. The gateway uses the actionable subset for buttons, PM links, reminders and pending counts.
+The status command reports the dependency. Technical waits do not expire as unanswered questions.
+The maintenance tick records an overdue item once. Check the producer and recovery condition when a
+project queue is blocked. A wait alone never dispatches a worker or polls a private system.
+For an internal wait, vault sync checks one task-local checksum list, using the declared receipt_manifest
+or a fresh handoff/SHA256SUMS.txt under the task work directory. Publish the list last by atomic rename.
+Use simple folder names with letters, digits, underscores, dots or hyphens. Only a new manifest reference
+and digest go to Supervisor. The machine rechecks the task, item and version under the project lock.
+A notice is unverified and cannot change any approval, validation result or release gate.
+External dependencies, user questions and candidate-validation waits keep their original routes.
+
+For technical questions use handoff internal. Preserve real choices, explicit approvals and secret forms.
+Staff checks use the authorized project roster. A scheduled agent's internal handoff records incomplete work
+and a job observation, without inventing a user task. A current validation pass already recorded by Kernel
+can trigger one evaluation for that validation. No person needs to find its identifier.
+
+New information attached to the parked task in PM resumes Supervisor evaluation. Old open forms can
+still deliver updates. Consultations stay separate. Verify the update, preserve corrections and offer a
+normal Go when a new PM instruction requires review. Receipt alone cannot grant access or allow release.
+
+The same public templates seed new projects and refresh unmodified copies on ready projects. Review
+customized copies separately and adopt changed employee snapshots through the existing approval path.
+A file refresh alone does not replace an approved runtime or update a scoped review authorization.
 
 ## Role lessons
 
@@ -49,6 +77,16 @@ A project-creation task (`bootstrap`) only drafts its charter; approval creates 
 `supervising` can also use the existing read-only employee question for one fact check after a completed PM turn.
 That check holds the same task's sole cursor. Its result or unavailability returns to the original evaluation
 with the latest task context. The employee receives the scoped question. The Supervisor retains the decision.
+
+For a scoped independent design review, assess whether the plan is executable. Kernel verifies isolation and
+records separate feasibility and design receipts. Future candidate evidence is not required before build;
+permissions required now are not deferred. Only a current pass can lead to the existing build approval.
+On the immediate review return, a same-design proposal with two blocked verdicts and all checklist items blocked
+is not work by itself. With unchanged inputs, no design draft and no concrete edit from the originating revision,
+Kernel parks one item on the original cursor, without dispatching a handoff. Later input, real rework, explicit
+receipt waits and owner choices keep their routes. A verified scope or authority conflict is one owner decision,
+not an inference from repeated blockage. Only invalid-result evaluation retries include the previous diagnostic,
+in the dynamic prompt suffix; normal approvals, retry budget and project access are unchanged.
 
 ## Chief of Staff
 A Chief of Staff is an independent project with `core.projects.kind=chief_of_staff`, not a third agent role.

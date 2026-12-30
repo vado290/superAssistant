@@ -256,6 +256,14 @@ def move_error(task: dict[str, Any], target: str, *, approving: tuple[str, ...] 
             return f"{kind} document is missing"
         if kind not in approving and not approval_valid(task, kind):
             return f"{kind} approval is missing or outdated"
+    draft = task.get("documents", {}).get("stage_draft") or {}
+    if (draft.get("role") == stage and (stage, target) in APPROVAL_FOR_MOVE
+            and stage in ("requirements", "design")):
+        return "the current draft must be submitted before approving a stage move"
+    if target == "build" and task.get("documents", {}).get("design_check"):
+        from assistant_kernel.core import design_checks
+        if design_checks.gates_build(task):
+            return "the requested independent review must pass for the current requirements and design"
     if (stage, target) == ("build", "review") and not validated_bundle(task):
         return "the current implementation has not passed validation"
     if target == "release" and task.get("kind", "delivery") == "delivery" and task.get("track") != "quick":

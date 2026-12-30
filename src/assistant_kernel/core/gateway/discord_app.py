@@ -16,7 +16,7 @@ from discord import app_commands
 
 from assistant_kernel.config import KernelSettings
 from assistant_kernel.core import i18n
-from assistant_kernel.core.gateway import card_details, run_activity
+from assistant_kernel.core.gateway import card_details, render, run_activity
 from assistant_kernel.core.gateway.config import GatewayConfig, bot_token, load_gateway_config
 from assistant_kernel.core.gateway.service import GatewayService, Reply
 from assistant_kernel.core.kernel import Kernel
@@ -291,8 +291,11 @@ class CoreDiscordClient(discord.Client):
                 await self._project_command(interaction, name)
             self.tree.command(name=name, description=i18n.t('discord.cmd_' + name))(callback)
 
-        for name in ('status', 'pending'):
+        for name in ('status', 'pending', 'staff'):
             simple(name)
+        @self.tree.command(name='memory', description=i18n.t('discord.cmd_memory'))
+        async def memory(interaction: discord.Interaction, page: int = 1):
+            await self._project_command(interaction, 'memory', page)
         if self.config.shared_bot:
             for name in ('binding', 'whoami', 'help', 'pm', 'prompt', 'stage', 'why', 'kernel-status'):
                 simple(name)
@@ -346,7 +349,21 @@ class CoreDiscordClient(discord.Client):
             log.exception('Discord /%s failed', name)
             text = i18n.t('discord.command_error')
         kwargs = {}
-        if len(text) > 1900:
+        if route and name in ('memory','status') and self.config.shared_bot and (
+                name=='status' or (text!=i18n.t('gw.no_permission') and len(text)>1600)):
+            owner, project = str(interaction.user.id), route[0]
+            page = 1 if name=='status' else (value or 1)+1
+            view = discord.ui.View(timeout=180)
+            button = discord.ui.Button(label=i18n.t('memory.open' if name=='status' else 'memory.next'))
+            async def show(click):
+                current = self.config.route(str(click.channel_id))
+                if str(click.user.id)!=owner or not current or current[0]!=project:
+                    return await click.response.send_message(i18n.t('gw.no_permission'),ephemeral=True)
+                await self._project_command(click,'memory',page)
+            button.callback=show
+            view.add_item(button)
+            kwargs['view']=view
+        if len(text) > 1900 and name!='memory':
             kwargs['file'] = discord.File(io.BytesIO(text.encode('utf-8')), filename='report.txt')
             text = text[:1800] + '\n' + i18n.t('card.long')
         await interaction.followup.send(text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), **kwargs)
@@ -355,6 +372,10 @@ class CoreDiscordClient(discord.Client):
         project, role = route
         channel = str(interaction.channel_id)
         channels = self.config.projects[project]
+        if name == 'memory':
+            return await self.kernel.memory_page(project,str(interaction.user.id),value or 1)
+        if name == 'staff':
+            return await self.service.staff_text(project)
         if name == 'help':
             return '\n'.join(f'/{cmd.name} — {cmd.description}' for cmd in self.tree.get_commands() if cmd.name != 'cancel')
         if name in ('binding', 'whoami'):
@@ -492,8 +513,14 @@ class CoreDiscordClient(discord.Client):
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or message.guild is None or str(message.guild.id) != self.config.guild_id:
             return
+        ref = getattr(message, "reference", None)
+        reference = None
+        if ref and getattr(message, "type", None) == discord.MessageType.reply:
+            reference = {"message_id": str(ref.message_id), "channel_id": str(ref.channel_id),
+                         "guild_id": str(ref.guild_id or message.guild.id)}
         await self.service.on_message(channel_id=str(message.channel.id), user_id=str(message.author.id),
                                       message_id=str(message.id), text=message.content,
+                                      reference=reference,
                                       attachments=[{"filename": a.filename, "size": a.size, "url": a.url}
                                                    for a in message.attachments])
 
@@ -529,10 +556,10 @@ class CoreDiscordClient(discord.Client):
                 if item and action == 'design' and card_details.design_sha(item):
                     markdown = await asyncio.to_thread(card_details.read_design, self.kernel.settings, route[0], item)
                     text = f'设计版本 `{card_details.design_sha(item)[:12]}`\n{markdown}'
+                elif action == 'instruction':
+                    text = render.instruction_detail(item) if item and item["kind"] == "next_step" else i18n.t("gw.stale")
                 elif action == 'design' or not item or not card_details.contract_sha(item):
                     text = i18n.t('gw.stale')
-                elif action == 'instruction':
-                    text = item['content']['instruction']
                 else:
                     markdown = await asyncio.to_thread(card_details.read_contract, self.kernel.settings, route[0], item)
                     entries = card_details.clauses(markdown)

@@ -12,6 +12,7 @@ import asyncio
 import json
 import os
 import signal
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -113,6 +114,8 @@ def parse_agent_result(text: str) -> dict[str, str]:
         keys = ('summary',) if outcome == 'completed' else ('question', 'progress') if outcome == 'needs_pm' else ()
         if keys and all(isinstance(value.get(k), str) and value[k].strip() for k in keys):
             report = {'outcome': outcome, **{k: value[k].strip() for k in keys}}
+            if outcome == "needs_pm" and value.get("handoff") in ("user", "internal") and "credential_request" not in value:
+                report["handoff"] = value["handoff"]
             if outcome == 'needs_pm' and 'credential_request' in value:
                 from assistant_kernel.core.credentials import KEY
                 fields = value['credential_request']
@@ -157,7 +160,10 @@ async def run_agent(run: dict[str, Any], ctx, vault: Path, job: dict[str, Any], 
                        '''## Output\n\nRead-only. Return exactly one JSON object. For a finished report use
 {"outcome":"completed","summary":"the complete user-facing report"}. If missing facts or a decision prevent completion use
 {"outcome":"needs_pm","question":"the specific decision needed","progress":"what you checked, intermediate references, and delivery status"}.
-Write values in the user's language. Keep secrets out of questions and progress. The PM takes over blocked runs.''' ]
+Write values in the user's language. Keep secrets out of questions and progress. For any missing technical result,
+runtime, staff or service dependency include "handoff":"internal" and identify the producer and recovery condition.
+Only a necessary choice or unique user input belongs in "handoff":"user". A technical handoff is recorded for
+review. Do not ask users for run IDs or to relay reports. Do not claim that a report was delivered.''' ]
     stable = "\n\n".join(stable_sections)
     prompt = "\n\n".join([stable,
         *(["## Project charter\n\n" + project_charter] if project_charter else []),
@@ -181,13 +187,14 @@ Write values in the user's language. Keep secrets out of questions and progress.
 
 async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
     """Synthetic pilot only. The caller supplies an isolated Linux worker and a public working copy."""
-    from assistant_kernel.core import prompt_cache
+    from assistant_kernel.core import prompt_cache, design_checks
     from assistant_kernel.core.db import one
     from assistant_kernel.core.executors.common import load_agent
     from assistant_kernel.harness.base import AgentTurnRequest
 
     project = run['project_id']
     binding = run['pilot_binding']
+    isolated = design_checks.isolated(run)
     root = ctx.services['pilot_public_root'].resolve(strict=True)
     role, work = ctx.kernel.pilot_assignment(run)
     async with ctx.kernel.db.tx() as c:
@@ -268,7 +275,17 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
                         "text": message["body"].get("text"),
                         "images": message["body"].get("images") or []}
                        for message in stage_inputs]
+        draft_body = None
+        if inp.get('draft_to_resume'):
+            async with ctx.kernel.db.tx() as c:
+                draft = await one(c, """SELECT result->>'draft_markdown' body FROM core.runs
+                    WHERE project_id=%s AND task_id=%s AND run_id=%s AND status='succeeded'
+                    AND input->'stage_assignment'->>'role_id'=%s
+                    AND result->>'outcome'='needs_pm'""", (project, run['task_id'], inp['draft_to_resume'], role))
+            draft_body = (draft or {}).get('body')
         brief = json.dumps({'instruction': inp.get('instruction'), 'note': inp.get('note'),
+                            'task_goal': inp.get('task_goal'),
+                            'unapproved_draft': draft_body,
                             **({'receipt_to_repair': inp['stage_receipt_error']} if 'stage_receipt_error' in inp else {}),
                             'corrections': corrections, 'basis': inp['stage_basis'], 'sealed_candidate': originals,
                             'questions': [{'id': q['id'], 'text': q['text']} for q in inp.get('questions') or []],
@@ -296,6 +313,10 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
         if (run['input']['generation'] != binding['generation'] or run['input']['config_sha256'] != config.config_sha256):
             raise ValueError('Selected specialist or shared scope changed')
         brief = run['input']['shared_question']
+        if run.get('task_id') and role == 'pm':
+            async with ctx.kernel.db.tx() as c:
+                entries = await design_checks.handoff_index(c, project, run['task_id'])
+            brief += design_checks.handoff_context(entries)
         if run['input'].get('stage_basis'):
             brief += '\nTask versions for this check:\n' + json.dumps(run['input']['stage_basis'])
     elif run['run_type'] == 'job' and ctx.services.get('team_project') == project:
@@ -340,7 +361,8 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
     writable = not assignment and not slot and role == 'build' and run['run_type'] == 'pm_turn' and run['input']['stage'] == 'build'
     sandbox = 'workspace-write' if writable else 'read-only'
     output = ('Return one JSON object. On completion use {"outcome":"completed","summary":"your nonempty report text"}. '
-              'The summary must be a top-level string. If blocked use outcome needs_pm with question and progress.')
+              'The summary must be a top-level string. If blocked use outcome needs_pm with question and progress. '
+              'Use handoff="internal" for technical dependencies and handoff="user" only for a real owner decision.')
     if assignment:
         output += (' Submit a changes array with path, content (UTF-8 text), and expected_sha256 '
                    '(the confirmed baseline hash or null for a new file). Kernel stages only approved targets. '
@@ -348,6 +370,16 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
     reviewing = role == 'review' and run['run_type'] == 'pm_turn' and not assignment
     if slot:
         output = stage_roles.output_contract(role)
+        if role in ('requirements', 'design', 'build'):
+            output += (' When returning needs_pm, set handoff="internal" for staff coordination or evidence, '
+                       'handoff="design_review" for independent review of an already submitted design, '
+                       'or handoff="user" for a real user decision. Do not submit credentials in text. '
+                       'Incomplete requirements or design markdown is retained as a draft only. '
+                       'For a complete design awaiting its first review, return completed with the full markdown '
+                       'and request an independent pre-build review in the summary.')
+        if role == 'design':
+            output += (' Only the Kernel can dispatch review. Never review your own work or claim user approval. '
+                       'For MCP work compare official MCP tools, SDKs and existing read-only adapters first.')
     elif reviewing:
         basis = run['input'].get('pilot_review_basis')
         if not basis:
@@ -356,7 +388,37 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
         output = ('Return JSON with outcome completed, summary, and a review object. Cite bundle_sha and '
                   'validation_sha from the locked record. State the evidence and any conflict with the '
                   'implementation claim in finding. Set verdict to pass or rework; for rework set return_to to build.')
-    if row['receipt'] is None:
+    if isolated:
+        # Use the exact brief authorized for this review, not the author's team history.
+        # No sealed candidate exists at design time.
+        pending = run['input']['design_check']
+        materials = ('the two authorized revisions and bound excerpts' if pending.get('scope')
+                     else 'only the supplied approved excerpts')
+        output = (
+            'Independent PRE-BUILD design review only. No code candidate or release approval. '
+            f'Review {materials} against the requested checks. Cite evidence and '
+            'counterexamples. Check whether the plan can be executed. Never demand a result due only after '
+            'build or your own session isolation proof. Missing prerequisites due now must block. Return JSON '
+            '{"outcome":"completed","summary":"...","design_review":{"requirements_sha":"<task_contract SHA>",'
+            '"design_sha":"<solution_design SHA>","verdict":"pass|rework|blocked","finding":"...",'
+            '"evidence":"precise checks and evidence references"}}. Echo both exact version digests.')
+        row["receipt"] = None
+        if pending.get('scope'):
+            try:
+                review_task = await ctx.kernel.get_task(run['task_id'])
+                material = design_checks.review_material(settings, review_task, pending)
+                packet = design_checks.packet_summary(pending, material)
+            except (KeyError, TypeError, ValueError, OSError):
+                return {"review_not_started": "materials_or_scope_changed"}
+            brief += ("\nKernel-verified role, author run references and authorized file hashes: "
+                      + json.dumps(packet) + "\nInspect both full files in the isolated current directory. "
+                      "The Kernel verifies the fresh physical session after you return. Never request raw session IDs.")
+            output += (' Also return a separate top-level feasibility object with verdict and items. '
+                       'Each item needs id, verdict, environment, evidence, counterexample, pass_if, fail_if, action. '
+                       'Fields are nonempty strings (at most 1500 characters each). Assess testability, not live execution. '
+                       'Use pass, rework or blocked; blocked dominates rework, which dominates pass. '
+                       'Cover each of these approved IDs exactly once: ' + json.dumps(pending['scope']['checks']))
+    if not isolated and row['receipt'] is None:
         async with ctx.kernel.db.tx() as c:
             inherited = await one(c, '''SELECT w.receipt FROM core.role_transfers x JOIN core.pilot_role_work w
                 ON (w.project_id,w.role_id,w.work_id,w.accepted_run)=(x.project_id,x.original_role,x.work_id,x.original_run)
@@ -375,10 +437,17 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
             if inherited:
                 row['receipt'] = inherited['receipt']
     from assistant_kernel.core.role_versions import skill_reference_packet
-    resources = await asyncio.to_thread(skill_reference_packet, config.selected_skill_paths)
+    paths = config.selected_skill_paths
+    if role in ('design', 'build'):
+        # Keep MCP-specific material out of unrelated bounded stage prompts.
+        import re
+        scope = ' '.join(str(run['input'].get(key) or '') for key in ('task_goal', 'instruction', 'note'))
+        if not re.search(r'\bMCP\b|Model Context Protocol|assistant-mcp-design', scope, re.I | re.ASCII):
+            paths = tuple(path for path in paths if Path(path).parent.name != 'assistant-mcp-design')
+    resources = await asyncio.to_thread(skill_reference_packet, paths)
     if resources:
         brief += '\nApproved skill resources: ' + json.dumps(resources, ensure_ascii=False)
-    memory_sha, lessons = await role_memory.snapshot(ctx.kernel, project, role) if not trial else ('', '')
+    memory_sha, lessons = await role_memory.snapshot(ctx.kernel, project, role) if not (trial or isolated) else ('', '')
     if lessons:
         brief += '\n\n' + lessons
     parts = prompt_cache.pilot_prompt(background=binding['public_background'], role_id=role,
@@ -391,7 +460,7 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
     async with ctx.kernel.db.tx() as c:
         colleagues = await all_rows(c, 'SELECT role_id FROM core.pilot_roles WHERE project_id=%s AND active ORDER BY role_id', (project,))
     parts = replace(parts, dynamic_context=parts.dynamic_context+'\nCurrent colleagues: '+', '.join(r['role_id'] for r in colleagues))
-    native = binding['native_id']
+    native = None if isolated else binding['native_id']
     probe = getattr(ctx.services['pilot_harness'], 'session_available', None)
     rotate = bool(native and (memory_sha or slot and role == 'review' or probe and not await asyncio.to_thread(probe, project, native)))
     if rotate:
@@ -405,7 +474,7 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
     request = AgentTurnRequest(project_id=project, prompt=parts.render(), cwd=cwd, physical_session_id=native,
         image_paths=image_paths,
         model=config.model, provider=config.provider, timeout_seconds=config.timeout_seconds,
-        sandbox=sandbox, bounded_workspace=True, generation_workspace_only=bool(memory_sha) or binding['generation'] > 1 or bool(slot and role == 'review'),
+        sandbox=sandbox, bounded_workspace=True, generation_workspace_only=isolated or bool(memory_sha) or binding['generation'] > 1 or bool(slot and role == 'review'),
         reasoning_effort=config.reasoning_effort, model_context_window_tokens=config.model_context_window_tokens,
         model_auto_compact_token_limit=config.model_auto_compact_token_limit, cancel_event=ctx.cancel,
         selected_skill_paths=config.selected_skill_paths, disabled_skill_paths=config.disabled_skill_paths,
@@ -425,7 +494,30 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
                 ctx.writer_pid = pid
                 await writer_handoff.bind_process(ctx.kernel, run, pid, ticks)
             request = replace(request, process_started_callback=started)
-    result = await ctx.services['pilot_harness'].run_turn(request)
+    trusted = {}
+    harness = ctx.services['pilot_harness']
+    if isolated and pending.get("scope"):
+        # The model can neither supply the preflight nor choose arbitrary material paths.
+        with tempfile.TemporaryDirectory(prefix="kernel-review-") as directory:
+            folder = Path(directory)
+            for name, data in material.items():
+                (folder / name).write_bytes(data)
+            preflight = getattr(harness, "preflight_review", None)
+            if not preflight:
+                return {"review_not_started": "preflight_unavailable"}
+            try:
+                proof = await asyncio.to_thread(preflight, folder, packet["body_sha256"])
+                if (not isinstance(proof, dict) or proof.get("read_only") is not True or not proof.get("version")
+                        or proof.get("sha256") != packet["body_sha256"]):
+                    return {"review_not_started": "preflight_unverified"}
+                if design_checks.scope(settings, review_task, config.config_sha256) != pending['scope']:
+                    return {"review_not_started": "scope_revoked"}
+            except (ValueError, OSError):
+                return {"review_not_started": "sandbox_or_material_unavailable"}
+            trusted = {"review_preflight": proof, "review_packet": packet}
+            result = await harness.run_turn(replace(request, cwd=folder))
+    else:
+        result = await harness.run_turn(request)
     if not result.physical_session_id or (native and result.physical_session_id != native):
         raise ValueError('Pilot harness could not verify the active thread')
     try:
@@ -437,11 +529,23 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
                 ctx.readonly_exit = dict(pgid=reader[0], start_ticks=reader[1], native_id=native,
                                          generation=binding['generation'], config_sha256=config.config_sha256)
         raise
+    if isolated and outcome['outcome'] == 'completed':
+        payload = json.loads(result.final_text)
+        outcome['design_review'] = payload.get('design_review')
+        if pending.get("scope"):
+            outcome['feasibility'] = payload.get('feasibility')
+    if slot and outcome['outcome'] == 'needs_pm' and not outcome.get('credential_request'):
+        payload = json.loads(result.final_text)
+        if payload.get('handoff') in ('internal', 'design_review') and role in ('requirements','design','build'):
+            outcome['handoff'] = payload['handoff']
+        if role in ('requirements', 'design') and isinstance(payload.get('markdown'), str) and payload['markdown'].strip():
+            outcome['draft_markdown'] = payload['markdown']
     if slot and outcome['outcome'] == 'completed':
         payload = json.loads(result.final_text)
         if (role == 'review' and originals and any(f.get('content_status') for f in originals['files'])
                 and isinstance(payload.get('review'), dict) and payload['review'].get('verdict') == 'pass'):
-            return_work = {'outcome': 'needs_pm', 'question': 'Provide reviewable access to the omitted files.',
+            return_work = {'outcome': 'needs_pm', 'handoff': 'internal',
+                           'question': 'Provide reviewable access to the omitted files.',
                            'progress': 'Sealed review materials exceeded the review budget.'}
             payload = {}
             outcome = return_work
@@ -454,7 +558,8 @@ async def execute_pilot_turn(run: dict[str, Any], ctx) -> dict[str, Any]:
         outcome['changes'] = json.loads(result.final_text).get('changes')
     if not assignment and not slot and run['run_type'] == 'pm_turn' and outcome['outcome'] != 'completed':
         raise ValueError('Pilot PM turn needs an explicit completed receipt')
-    return {**outcome, **role_memory.result_fields(memory_sha, result.final_text),
+    return {**outcome, **trusted, **role_memory.result_fields(memory_sha, result.final_text),
+            'skill_resources': [resource['resource'] for resource in resources],
             'session_id': result.physical_session_id, 'config_sha256': config.config_sha256,
             'model_metadata': result.metadata, 'pilot_receipt': {'generation': binding['generation'],
             'native_id': result.physical_session_id, 'config_sha256': config.config_sha256, 'work': outcome}}

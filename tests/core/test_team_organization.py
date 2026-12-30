@@ -8,6 +8,23 @@ from assistant_kernel.core.executors.job import execute_pilot_turn, load_product
 from .test_personnel import enrolled
 
 
+async def test_staff_view_is_current_read_only_and_bounded(kernel,project_files):
+    from .test_gateway import GatewayConfig, ProjectChannels, FakeTransport, GatewayService
+    gateway=GatewayService(kernel, GatewayConfig('g',frozenset({'owner'}),
+        {'p1':ProjectChannels('p1','1','2')}),FakeTransport())
+    assert 'right now' in await gateway.staff_text('p1')
+    await enrolled(kernel,project_files)
+    assert not await gateway.on_message(channel_id='1',user_id='stranger',message_id='m0',text='/staff')
+    await gateway.on_message(channel_id='1',user_id='owner',message_id='m1',text='/staff')
+    visible=gateway.transport.in_channel('1')[0]['text']
+    assert 'revision' in visible and 'open assignments' in visible and 'Verified skills' in visible
+    assert 'config_sha256' not in visible and str(project_files) not in visible
+    assert not await kernel.active_task('p1') and not await kernel.claim('worker')
+    async with kernel.db.tx() as c:
+        await c.execute("UPDATE core.pilot_threads SET paused=true WHERE project_id='p1'")
+    assert 'right now' in await gateway.staff_text('p1')
+
+
 async def test_team_from_empty_position(kernel, project_files, sim, fake_harness, tmp_path):
     await enrolled(kernel, project_files)
     kernel.triage = True
@@ -62,7 +79,11 @@ async def test_all_five_load_own_method(kernel,project_files):
     for role in stage_roles.ROLES:
         config=load_product_agent(kernel.settings,'p1',role)
         method='stage-'+role+'-method'
-        assert config.skill_labels == ('employee-operating-rules@1', method+'@1.0.0')
+        version = {'release': '1.0.0', 'review': '1.4.0', 'build': '1.4.0'}.get(role, '1.2.0')
+        expected = ('employee-operating-rules@1', method+'@'+version)
+        if role in ('design','build'):
+            expected += ('assistant-mcp-design@1.6.0',)
+        assert config.skill_labels == expected
         assert skills.parse(skills.agent_skill_dir(project_files,role)/method/'SKILL.md').body in config.skills_text
 
 

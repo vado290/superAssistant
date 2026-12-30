@@ -20,7 +20,8 @@ def test_pinned_revision_and_compact_display(kernel_settings):
     item = dict(item_id=TASK, kind='next_step', target={'kind':'task','id':TASK}, content={
         'target_stage':'design', 'instruction':'full instruction', 'approve':['requirements'], 'doc_shas':{'requirements':sha}})
     body = render.render_item(item)
-    assert sha[:12] in body['text'] and 'full instruction' not in body['text']
+    assert sha[:12] not in body['text'] and 'full instruction' not in body['text']
+    assert card_details.contract_sha(item) == sha
     assert len(body['buttons']) == 5
     md = card_details.read_contract(kernel_settings, 'p1', item)
     assert md == original and card_details.clauses(md) == {'A1':'- A1：原版。\n  继续。','A7':'- A7：七。'}
@@ -63,10 +64,13 @@ async def test_progress_edits_same_message_and_finishes(monkeypatch):
     try:
         await client._sync_activity()
         assert channel.send.await_args.kwargs['view'].children[0].custom_id == f'core:{TASK}:activity'
-        row.update(status='succeeded', task_state='awaiting_user', ended_at=now)
+        kernel.card.return_value = {"items": [{"kind": "next_step", "target": {"kind": "task", "id": TASK}}]}
+        row.update(status='succeeded', task_state='awaiting_user', task_id=TASK, ended_at=now)
         await client._sync_activity()
         channel.send.assert_awaited_once()
         assert '<#3>' in message.edit.await_args.kwargs['content']
+        assert TASK[:8] not in message.edit.await_args.kwargs['content']
+        assert '搜索 · 开始' not in message.edit.await_args.kwargs['content']
         assert not client.activity_messages
     finally:
         await client.close()
@@ -133,7 +137,8 @@ async def test_open_design_returns_pinned_revision_privately(kernel_settings):
         'display_design_sha':latest})
     body = render.render_item(item)
     button = next(b for b in body['buttons'] if b['label'] == '查看设计文档')
-    assert sha[:12] in body['text'] and old not in body['text']
+    assert sha[:12] not in body['text'] and old not in body['text']
+    assert card_details.design_sha(item) == sha
     kernel.card.return_value = {'items':[item]}
     client = CoreDiscordClient(kernel, GatewayConfig('1', frozenset({'4'}), {project:ProjectChannels(project,'2','3')}))
     click = SimpleNamespace(guild_id=1, channel_id=3, user=SimpleNamespace(id=4), response=AsyncMock(), followup=AsyncMock())

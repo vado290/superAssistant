@@ -323,7 +323,7 @@ STAGE_DUTIES = {
     'requirements': 'Clarify goals, boundaries and testable acceptance criteria. Deliver the task contract.',
     'design': 'Design implementation, dependencies and verification against the approved task contract.',
     'build': 'Implement approved text candidates and record changes and self-test evidence.',
-    'review': 'Review the locked candidate against the approved design and validation evidence. Report findings.',
+    'review': 'Independently check an assigned design or review the locked candidate against approved design and validation evidence. Report findings.',
     'release': 'Prepare a release summary tied to the validated version. Kernel publishes after user approval.',
 }
 

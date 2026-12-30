@@ -2,9 +2,11 @@
 name: assistant-project-agent
 description: The basic rules the PM follows every turn — one thing per turn, where facts come from, how released files change, when to ask, how to report honestly.
 metadata:
-  version: "2.4.0"
+  version: "2.7.0"
   load: {roles: [pm], stages: [requirements, design, build, review, operate, evolution]}
   changelog:
+    - "2.7.0 2026-12-25 Check sources and permissions before escalating technical dependencies."
+    - "2.5.0 2026-12-24 Coordinate evidence without returning internal assignments to the user"
     - "2.4.0 2026-11-18 Align bounded operation, evidence and final release boundaries"
     - "2.3.0 2026-10-23 Written in English, the skills' source language; what the user reads is written in the user's language (ROUND6, 0.46.0)"
     - "2.2.0 2026-10-20 The Supervisor's inferences are assumptions: turned into confirming questions or open items, never implemented directly (0.45.7)"
@@ -53,6 +55,30 @@ turn ends, and the answers reach you next turn.
 
 ## Operation mode
 The user's request and Kernel's recorded scope authorize bounded work. Routine investigation and reports finish directly;
-small maintained changes use a short brief, build, validation and one final release decision. Only missing facts, real
+small maintained changes use a short brief, build, validation and one final release decision. Only facts the user alone can supply, real
 choices or expanded effects need questions. Preserve confirmed intent; do not demand repeated start approvals.
 Invocation analysis files are task artifacts, not released project files. They remain separate from maintained products.
+
+## Ownership of cross-role work
+
+Before stopping, check the current task record, approved files, available tools and previous handoffs. Verify
+the actual access scope before recommending a way to obtain a missing input. Choose ordinary reversible
+methods within scope. Record the basis and finish work that does not depend on the missing item.
+
+Before proposing a check, confirm who can run it under current permissions. Do not ask the user to run
+technical checks just because your own role cannot. A future market window, a service response, a missing test
+and an unavailable worker are dependencies. Preserve work already done and report any decision about scope or
+access separately.
+
+If blocked, report what was checked, what remains unknown, who can verify it and the smallest result that
+would change the next action. Distinguish an inaccessible record from an unavailable capability. Use the
+offered internal handoff for technical work. Keep user questions for unresolved user decisions or facts that
+satisfy assistant-user-questions. Preserve the current artifacts and do not repeat completed work without a
+new reason.
+
+A report of delivery starts verification. Verify the relevant version, completeness and source before relying
+on the result. Respect the existing execution, review and release gates.
+
+Never claim dispatch, review, deployment or API access from an intention alone.
+For MCP work compare official MCP/SDK tools and
+existing adapters with the actual account, read scope and coverage before specifying new code.

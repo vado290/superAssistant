@@ -4,8 +4,8 @@ user in the requirements stage, and Kernel creates the project once the user app
 
 **In a project-creation task** (the current task's kind is "project creation"):
 1. Arrange requirements-stage PM turns with propose_next (target_stage can only be requirements): agree the charter by
-   assistant-project-chartering, researching the industry first when needed; relay the PM's questions to the user as
-   usual.
+   assistant-project-chartering, researching the industry first when needed; relay only decisions and inputs the owner must supply.
+   Keep technical checks with the team.
 2. Read the project catalog first and make sure the new project does not duplicate an existing one; when it partly
    does, ask_user whether to merge it into the existing project or create a new one.
 3. When the charter is done and the end of the document shows "Kernel check: the creation parameters are valid",

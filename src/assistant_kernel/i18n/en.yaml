@@ -117,6 +117,9 @@ card.answer: Answer
 card.answer_range: Answer {start}-{end}
 card.other_thoughts: Other thoughts…
 card.next_step: '▶ Next step: {stage}'
+card.assumptions_hint: 'This plan includes assumptions. Check the details or choose Change to correct them.'
+card.instruction_button: 'View details'
+card.check_details: 'Review the proposed work in View details before continuing.'
 card.approve_with_execute: ⚠ Pressing "Go" also approves {names}.
 card.inferred: My inference (not confirmed by you — if it is wrong, press "Change" and tell me)
 card.basis: ' (basis: {basis})'
@@ -166,6 +169,8 @@ card.closed_decision: ~~Decision card~~ handled or replaced by a newer card.
 card.pointer: '📌 Something needs your attention — see the Supervisor channel: {link}'
 cmd.confirm_word: confirm
 gw.stale: This card was updated or handled — see the latest card in the Supervisor channel.
+gw.use_card: 'I could not safely match this reply. Please use the current card. For several questions, reply with one numbered answer per line.'
+gw.partial_reply: 'Saved your answers. The remaining questions are still open on the same card.'
 gw.evolve: 'A review is scheduled: the PM looks back at recent runs and proposes improvements; you decide on the card in the Supervisor channel.'
 gw.cancel_confirm: 'Cancel the current task? Send: /cancel {word}'
 gw.no_permission: You may not act on this card.
@@ -320,6 +325,12 @@ mx.grant_q: Grant access to this directory?
 mx.project_task_q: Start a project-creation task and agree the project charter first?
 mx.create_project_q: Create project {project_id} from the charter?
 mx.pm_raw: The PM's questions
+mx.draft_wait: A newer draft is pending. Resume the current stage to submit the reviewed text before advancing.
+mx.blocked_design_wait: 'Both current reviews are blocked ({checks}); no supported design edit was proposed. PM coordinates the missing prerequisites. This card has not dispatched a handoff. Resume this task with new evidence, a specific correction or a scope decision.'
+mx.confirmed_context: User answers selected for this handoff (evidence, not execution authority)
+mx.choose_one: Choose one option or write your own answer instead of submitting the entire list.
+mx.internal_wait: Waiting for an internal handoff. No action is needed from you.
+mx.design_check_wait: "Independent design check not dispatched ({reason}). Verify the current version, eligible reviewer and fresh session before resuming."
 mx.reconcile_unsure: The release result is uncertain — check it and choose what actually happened.
 mx.project_created: 🆕 Project {project_id} created.
 mx.created_grant_reason: 'approved with the project''s creation: {purpose}'
@@ -426,15 +437,35 @@ kernel.revoked_command: revoked by the user with /grants revoke
 card.history_status: '**Status:** {status}'
 card.history_replaced: '**Status:** Replaced by a newer card.'
 card.history_closed: '**Status:** Closed; no longer actionable. Detailed outcome is unavailable here.'
-card.history_receipt: '**Recorded response — card {item}**
-
-{status}'
 card.history_credential: '[Credential provided; value omitted]'
-card.history_instruction: '**Confirmed PM instruction — queued**
+card.history_instruction: 'Accepted. The PM has queued the next step ({stage}).'
+card.history_choice: 'Accepted — {choice}
 
-Task: {task} · Stage: {stage} · Card: {item}
-
-{instruction}'
+  The PM has queued the next step ({stage}).'
+cmd.needs_check: 'progress needs checking'
+discord.cmd_memory: View your project memory privately, one page at a time.
+memory.page: 'Project memory · {page}/{pages}'
+memory.recheck: 'A newer correction needs review. No approval was applied.'
+memory.open: 'Private project memory'
+memory.next: 'Next page'
+discord.cmd_staff: View current project roles and verified capabilities.
+staff.checked: 'Project staff · checked {time}'
+staff.entry: |-
+  **{role}** · revision {version} · open assignments {count}
+  {duties}
+  Verified skills · {skills}
+staff.unknown: Duties not recorded.
+staff.unverified: No verified skill recorded.
+staff.pending: Pending verification. This role cannot take new questions yet.
+staff.unavailable: No eligible directory entries are available right now. The PM can check availability.
+memory.rules: 'Goals and preferences'
+memory.ideas: 'Ideas and findings'
+memory.work: 'Open commitments'
+memory.changes: 'Recent corrections'
+memory.review_goal: 'Check the agreed follow-up against the original evidence.'
+memory.missing: 'PM must verify the evidence and any outstanding decisions before closing.'
+memory.unchecked: '{count} owner messages still need review. No follow-up is confirmed for those messages.'
+cmd.cursor_gap: 'Last recorded step: {stage} at {time}. The PM must verify the result before retrying. See /kernel-status for recent runs or ask the PM to check.'
 
 access.request_message: A project-level read-only access request is waiting for your approval.
 decision.project_access_request: Cross-project read-only access
@@ -473,9 +504,15 @@ discord.reopen_form: "Reopen form"
 gw.answer_duplicate: "This submission was already received. Check the current project card."
 card.edit_answers_help: Open Answer to edit the suggested text or submit it as shown. For multiple pages, submit each page.
 gw.long_suggestion: The suggestion exceeds 4,000 characters. Enter your answer using the card as a reference.
-card.receipt_title: Waiting for external evidence
-card.provide_receipt: Provide evidence
-gw.receipt_label: Evidence or requested change
+card.background: Waiting for a dependency. No answer is needed.
+gw.activity_action: "Action needed → <#{channel}>"
+cmd.background: waiting for a dependency
+cmd.background_help: "No answer is required. You can add a correction in the PM channel or use /cancel confirm to stop."
+gw.dependency_note: Add a task update
+gw.receipt_label: New result or requested change
 gw.receipt_hint: Give the result or its location. Omit passwords and keys.
-gw.receipt_empty: The task is still waiting. Enter evidence or a requested change.
-done.external_receipt: Evidence received. The Supervisor is queued to review it.
+gw.receipt_empty: No update was recorded. The task is still waiting.
+done.external_receipt: Update received for verification. The Supervisor is queued to review it.
+
+card.internal_title: Waiting for an internal handoff · no repeat approval needed
+gw.same_evidence: This update is already recorded for this task version.

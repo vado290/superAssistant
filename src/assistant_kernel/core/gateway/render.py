@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from assistant_kernel.core.cards import waits_for_external_receipt
+from assistant_kernel.core.cards import dependency, internal_wait, waits_for_external_receipt
 from assistant_kernel.core.gateway.card_details import contract_sha, design_sha
 from assistant_kernel.core.i18n import stage_name as i18n_stage_name, t
 
@@ -62,9 +62,13 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
     """{'text', 'buttons', 'attachment'} for one card item."""
     content, item_id = item["content"], item["item_id"]
     message = content.get("message") or ""
-    if waits_for_external_receipt(item):
-        text, attachment = _fit(f"**{t('card.receipt_title')}**\n{message}")
-        buttons = [button(item_id, "revise", t("card.provide_receipt")), button(item_id, "stop")]
+    if dependency(item):
+        # Only used for an explicit status lookup. No buttons or reminder traffic.
+        title = t("card.internal_title" if internal_wait(item) else "card.background")
+        summary = content.get("summary") or ""
+        detail = "\n".join(dict.fromkeys(s for s in (message, summary) if s))
+        text, attachment = _fit(f"**{title}**\n{detail}")
+        buttons = []
     elif item["kind"] == "questions":
         lines = [f"**{t('card.questions_title')}**\n{message}".rstrip()]
         for number, q in enumerate(content["questions"], 1):
@@ -82,6 +86,8 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
         buttons += [button(item_id, "revise", t("card.other_thoughts")), button(item_id, "stop")]
         text, attachment = _fit("\n".join(lines))
     elif item["kind"] == "next_step":
+        if not message or message == content["instruction"]:
+            message = t("card.check_details")
         lines = [f"**{t('card.next_step', stage=stage_name(content['target_stage']))}**", message]
         if content.get("track_changed") and content.get("track") in ("quick", "full"):
             lines.append(t(f"track.{content['track']}"))
@@ -90,15 +96,7 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
                                                     for a in content["approve"])
             lines.append(t("card.approve_with_execute", names=names))
         if content.get("inferred_intent"):
-            lines.append(f"\n**{t('card.inferred')}**\n" + "\n".join(
-                f"- {i['text']}" + (t("card.basis", basis=i["basis"]) if i.get("basis") else "")
-                for i in content["inferred_intent"]))
-        if contract_sha(item):
-            lines.append(f"送审版本 `{contract_sha(item)[:12]}`")
-        else:
-            lines.append(f"\n**{t('card.instruction')}**\n{content['instruction']}")
-        if design_sha(item):
-            lines.insert(2, f"设计版本 `{design_sha(item)[:12]}`")
+            lines.append(t("card.assumptions_hint"))
         buttons = [button(item_id, a) for a in ("execute", "revise", "stop")]
         text, attachment = _fit("\n".join(line for line in lines if line))
     else:
@@ -150,11 +148,22 @@ def render_item(item: dict[str, Any]) -> dict[str, Any]:
         text, attachment = _fit(body)
     if contract_sha(item):
         buttons.append(button(item_id, 'contract', '查看条款'))
-        if item['kind'] == 'next_step':
-            buttons.append(button(item_id, 'instruction', '查看 PM 指令'))
+    if item['kind'] == 'next_step':
+        buttons.append(button(item_id, 'instruction', t("card.instruction_button")))
     if design_sha(item):
         buttons.append(button(item_id, 'design', '查看设计文档'))
     return {"text": text, "buttons": buttons, "attachment": attachment}
+
+
+def instruction_detail(item: dict[str, Any]) -> str:
+    """Only shown in the private, current-item detail view."""
+    content = item["content"]
+    lines = [content["instruction"]]
+    if content.get("inferred_intent"):
+        lines.append(t("card.inferred"))
+        lines.extend(i["text"] + (t("card.basis", basis=i["basis"]) if i.get("basis") else "")
+                     for i in content["inferred_intent"])
+    return "\n\n".join(lines)
 
 
 def _followup_line(number: int, followup) -> str:

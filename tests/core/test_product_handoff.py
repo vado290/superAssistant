@@ -92,3 +92,23 @@ async def test_other_handoff_routes(kernel, action):
         assert not reply['task_id']
         async with kernel.db.tx() as c:
             assert (await one(c,'SELECT result FROM core.runs WHERE run_id=%s',(rid,)))['result']['handoff_state'] == 'stopped'
+
+
+async def test_internal_job_handoff_records_dependency_without_user_or_auto_task(kernel):
+    now = datetime.now(timezone.utc)
+    spec = {"type": "agent", "entry": "agents/analyst", "prompt": "Check feed"}
+    async with kernel.db.tx() as conn:
+        job = await one(conn, """INSERT INTO core.jobs(project_id,job_id,kind,spec,manifest_sha)
+            VALUES ('p1','feed','job',%s,'test') RETURNING *""", (Jsonb(spec),))
+        await machine.enqueue_job(conn, job, now, manual=False, mutex_key="job:p1:feed")
+    run = await kernel.claim("worker", run_types=("job",))
+    result = parse_agent_result('{"outcome":"needs_pm","handoff":"internal","question":"Feed maintenance",'
+                                '"progress":"Provider unavailable"}')
+    await kernel.complete(run, result)
+    assert await kernel.card("p1") is None
+    async with kernel.db.tx() as conn:
+        saved = await one(conn, "SELECT status,result FROM core.runs WHERE run_id=%s", (run["run_id"],))
+        assert saved["status"] == "handed_off" and saved["result"]["handoff_state"] == "dependency"
+        assert not await one(conn, "SELECT 1 FROM core.tasks")
+        assert await one(conn, "SELECT 1 FROM core.task_events WHERE kind='job_result' AND run_id=%s",
+                         (run["run_id"],))

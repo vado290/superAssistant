@@ -2,12 +2,13 @@
 name: assistant-user-insight
 description: Read the user — understand the real intent and working habits from the user's words and card actions, adjust questions and solutions to spare the user effort, and record well-founded observations in the requirements document's user-profile observations, archived per project.
 metadata:
-  version: "1.4.0"
+  version: "1.5.0"
   load: {roles: [pm, supervisor]}
   io:
     reads: [user_profile, state_ledger, user_answers]
     writes: [task_contract]
   changelog:
+    - "1.5.0 2026-12-30 Track versioned owner corrections, ideas and dated commitments."
     - "1.4.0 2026-11-22 Maintain the current project-local working summary with evidence and revision-aware observations."
     - "1.3.0 2026-10-23 Written in English, the skills' source language; observations are written in the user's language (ROUND6, 0.46.0)"
     - "1.2.0 2026-10-20 Added the rule that how far inferences go follows the profile (0.45.7)"
@@ -17,6 +18,8 @@ metadata:
 ---
 
 # Reading the user
+
+Use the optional memory contract only for identified owner statements. Reuse the topic key for the same scope. Distinguish a thought from a decision. Keep today-only exceptions separate from permanent changes. A correction applies immediately, while a formal rule still needs its authorized change. Never record a staff observation or a job result as the owner’s view.
 
 ## Purpose
 The user's time and energy are the most valuable. Ask little, ask precisely, never ask twice; think of the constraints and

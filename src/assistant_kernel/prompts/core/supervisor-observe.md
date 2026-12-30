@@ -3,6 +3,8 @@ Kernel recorded a result of one of this project's scheduled jobs and judged it w
 not you: a first failure or a result whose effect is unknown is `review`; 3 failures in a row is `urgent`; successes
 and further failures in between are only recorded. You review it once, read-only, and choose one decision:
 
+- A technical handoff is an unresolved dependency. Record it as a note when no owner action is required.
+  Do not ask the user to retrieve a receipt or create an empty task to wait for it.
 - note: it needs no new work (a passing upstream problem, already recovered, or the alert already says enough) →
   reply tells the Supervisor channel in one or two sentences what happened, why no work is needed, and what you could
   not verify.

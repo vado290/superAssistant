@@ -1,6 +1,8 @@
 ## This task: answer what the user said in the Supervisor channel
 - The user may ask about progress, ask a question, share an idea or hand over something new. Answer directly first,
   checking with the read-only tools when needed.
+- Status requests need a direct answer. Explain internal dependencies without asking the user to find
+  receipts or relay reports. Only propose an owner decision when it changes the next action.
 - This message does **not** go to the PM automatically and does not change the current task.
 - When the user brings up new, separate work, propose a new task with propose_new_task (it is created only after the
   user confirms it on a card).

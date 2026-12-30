@@ -14,7 +14,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from assistant_kernel.config import KernelSettings
-from assistant_kernel.core import cards, i18n, machine, rules
+from assistant_kernel.core import cards, i18n, invariants, machine, rules, project_memory
 from assistant_kernel.core.db import Database, all_rows, event, lock_project, one
 
 EVOLUTION_GOAL = "kernel.evolution_goal"   # interface text key: the weekly review's goal in the project's language
@@ -149,7 +149,8 @@ class Kernel:
 
     async def receive(self, project_id: str, *, role: str, text: str, channel: str = "api",
                       chat_id: str | None = None, user_id: str | None = None,
-                      external_event_id: str | None = None, images: list[dict] = ()) -> dict[str, Any]:
+                      external_event_id: str | None = None, images: list[dict] = (),
+                      card_channel: str | None = None, reference_id: str | None = None) -> dict[str, Any]:
         """Store one inbound user message and route it: PM channel → task, Supervisor channel → consult.
 
         A repeated external_event_id is recognised and not processed again.
@@ -161,6 +162,31 @@ class Kernel:
             await asyncio.to_thread(validate_refs, self.settings, project_id, images)
         async with self.db.tx() as c:
             await lock_project(c, project_id)
+            if channel == "discord" and card_channel and user_id and external_event_id and not images:
+                card = await cards.open_card(c, project_id)
+                match = cards.text_answer(card, card_channel, reference_id, text)
+                # References to ordinary conversation must not turn into answers, even for exact choices.
+                displayed = ((card or {}).get("display") or {}).get("messages", {})
+                card_ref = reference_id is not None and any(
+                    where.get("channel_id") == card_channel and where.get("message_id") == reference_id
+                    for where in displayed.values())
+                if match or card_ref:
+                    if await one(c, "SELECT 1 FROM core.messages WHERE channel='discord' AND external_event_id=%s",
+                                 (external_event_id,)):
+                        return {"action": "duplicate"}
+                    if not match:
+                        return {"action": "use_card"}
+                    item, answers = match
+                    task = await machine.load_task(c, item["target"]["id"])
+                    source = await one(c, "SELECT user_id FROM core.messages WHERE project_id=%s AND message_id=%s",
+                                       (project_id, task["source_message_id"])) if task else None
+                    if (not task or task["project_id"] != project_id or task["state"] != "awaiting_user"
+                            or not source or source["user_id"] != user_id):
+                        return {"action": "use_card"}
+                    return await self._act_locked(
+                        c, project_id, item["item_id"], "answer_page", {"answers": answers, "paged": True},
+                        user_id, external_event_id, incoming={"text": text, "reference_id": reference_id},
+                        chat_id=chat_id, role=role)
             message = await one(
                 c, """INSERT INTO core.messages(project_id, channel, chat_id, user_id, direction, role, body,
                                                 external_event_id)
@@ -171,7 +197,7 @@ class Kernel:
                  Jsonb({"text": text, **({"images": images} if images else {})}), external_event_id))
             if message is None:
                 return {"action": "duplicate"}
-            routed = (await machine.user_input(c, project_id, message, triage=self.triage) if role == "pm"
+            routed = (await machine.user_input(c, project_id, message, triage=self.triage, settings=self.settings) if role == "pm"
                       else await machine.consult(c, project_id, message))
             return {"message_id": str(message["message_id"]), **routed}
 
@@ -252,63 +278,69 @@ class Kernel:
         """Apply a card action. Raises cards.StaleItem for replaced/handled items (UI: 'card updated')."""
         async with self.db.tx() as c:
             await lock_project(c, project_id)
-            missing = []
-            unvisited = []
-            if action in ("answer_page", "submit") and (action == "answer_page" or (values or {}).get("answers")):
-                if external_event_id and await one(c, "SELECT 1 FROM core.messages WHERE channel='card' AND external_event_id=%s", (external_event_id,)):
-                    return {"action": "duplicate"}
-                card = await cards.open_card(c, project_id)
-                item = next((i for i in (card or {}).get("items", []) if i["item_id"] == item_id), None)
-                if item is None or item["kind"] != "questions":
-                    raise cards.StaleItem()
-                questions = item["content"]["questions"]
-                submitted = (values or {}).get("answers", {})
-                page = {q["id"]: submitted[q["id"]] for q in questions
-                        if q["id"] in submitted}
-                if action == "answer_page":
-                    target = str(item["target"]["id"])
-                    saved = (card.get("drafts") or {}).get(target, {})
-                    drafts = {q["id"]: saved[q["id"]] for q in questions if q["id"] in saved}
-                    supplied = {**drafts, **page}
-                    missing = [q["text"] for q in questions if q.get("required", True) and not str(supplied.get(q["id"], "")).strip()]
-                    if values.get("paged"):
-                        # Draft text survives a card revision; confirmation belongs to this item only.
-                        visited = set(page)
-                        if drafts:
-                            previous = await all_rows(c, """SELECT DISTINCT jsonb_object_keys(
-                                body->'card_action'->'values'->'answers') AS id FROM core.messages
-                                WHERE project_id=%s AND channel='card' AND direction='inbound'
-                                AND body->'card_action'->>'action'='answer_page'
-                                AND body->'card_action'->>'item_id'=%s""", (project_id, item_id))
-                            visited.update(row["id"] for row in previous)
-                        unvisited = [q["id"] for q in questions if q["id"] not in visited]
-                    if missing and not values.get("paged"):
-                        return {"missing": missing}
-                clean = await self.store_secret_answers(project_id, item_id, page, questions=questions)
-                if action == "answer_page":
-                    if missing or unvisited:
-                        await cards.save_draft(c, project_id, target, clean)
-                    else:
-                        action, clean = "submit", {**drafts, **clean}
-                values = {"answers": clean}
-            record = await one(
-                c, """INSERT INTO core.messages(project_id, channel, user_id, direction, role, body,
-                                                external_event_id)
-                      VALUES (%s, 'card', %s, 'inbound', 'supervisor', %s, %s)
-                      ON CONFLICT (channel, external_event_id) WHERE external_event_id IS NOT NULL DO NOTHING
-                      RETURNING message_id""",
-                (project_id, user_id, Jsonb({"card_action": {"item_id": item_id, "action": action,
-                                                              "values": values or {}}}), external_event_id))
-            if record is None:
+            return await self._act_locked(c, project_id, item_id, action, values, user_id, external_event_id)
+
+    async def _act_locked(self, c, project_id, item_id, action, values, user_id, external_event_id,
+                          *, incoming=None, chat_id=None, role="supervisor"):
+        """The same draft, event and transition for a modal and a matched Discord answer."""
+        missing = []
+        unvisited = []
+        if action in ("answer_page", "submit") and (action == "answer_page" or (values or {}).get("answers")):
+            if not incoming and external_event_id and await one(c, "SELECT 1 FROM core.messages WHERE channel='card' AND external_event_id=%s", (external_event_id,)):
                 return {"action": "duplicate"}
-            if missing or unvisited:
-                return {"missing": missing, "unvisited": unvisited}
-            result = await machine.on_action(c, project_id, item_id, action, values or {},
-                                             source_message_id=record["message_id"], settings=self.settings)
-            return {"action": action, "task_id": str(result["task_id"]) if result.get("task_id") else None,
-                    **({"external_receipt": True} if result.get("external_receipt") else {}),
-                    **({"access_status": result["access_status"]} if "access_status" in result else {}),
-                    **({"handoff": result["handoff"]} if "handoff" in result else {})}
+            card = await cards.open_card(c, project_id)
+            item = next((i for i in (card or {}).get("items", []) if i["item_id"] == item_id), None)
+            if item is None or item["kind"] != "questions":
+                raise cards.StaleItem()
+            questions = item["content"]["questions"]
+            submitted = (values or {}).get("answers", {})
+            page = {q["id"]: submitted[q["id"]] for q in questions
+                    if q["id"] in submitted}
+            if action == "answer_page":
+                target = str(item["target"]["id"])
+                saved = (card.get("drafts") or {}).get(target, {})
+                drafts = {q["id"]: saved[q["id"]] for q in questions if q["id"] in saved}
+                supplied = {**drafts, **page}
+                missing = [q["text"] for q in questions if q.get("required", True) and not str(supplied.get(q["id"], "")).strip()]
+                if values.get("paged"):
+                    # Draft text survives a card revision; confirmation belongs to this item only.
+                    visited = set(page)
+                    if drafts:
+                        previous = await all_rows(c, """SELECT DISTINCT jsonb_object_keys(
+                            body->'card_action'->'values'->'answers') AS id FROM core.messages
+                            WHERE project_id=%s AND channel IN ('card','discord') AND direction='inbound'
+                            AND body->'card_action'->>'action'='answer_page'
+                            AND body->'card_action'->>'item_id'=%s""", (project_id, item_id))
+                        visited.update(row["id"] for row in previous)
+                    unvisited = [q["id"] for q in questions if q["id"] not in visited]
+                if missing and not values.get("paged"):
+                    return {"missing": missing}
+            clean = await self.store_secret_answers(project_id, item_id, page, questions=questions)
+            if action == "answer_page":
+                if missing or unvisited:
+                    await cards.save_draft(c, project_id, target, clean)
+                else:
+                    action, clean = "submit", {**drafts, **clean}
+            values = {"answers": clean}
+        record = await one(
+            c, """INSERT INTO core.messages(project_id, channel, chat_id, user_id, direction, role, body,
+                                            external_event_id)
+                  VALUES (%s, %s, %s, %s, 'inbound', %s, %s, %s)
+                  ON CONFLICT (channel, external_event_id) WHERE external_event_id IS NOT NULL DO NOTHING
+                  RETURNING message_id""",
+            (project_id, "discord" if incoming else "card", chat_id, user_id, role,
+             Jsonb({**(incoming or {}), "card_action": {
+                 "item_id": item_id, "action": action, "values": values or {}}}), external_event_id))
+        if record is None:
+            return {"action": "duplicate"}
+        if missing or unvisited:
+            return {"missing": missing, "unvisited": unvisited}
+        result = await machine.on_action(c, project_id, item_id, action, values or {},
+                                         source_message_id=record["message_id"], settings=self.settings)
+        return {"action": "recheck" if result.get('recheck') else action, "task_id": str(result["task_id"]) if result.get("task_id") else None,
+                **({"external_receipt": True} if result.get("external_receipt") else {}),
+                **({"access_status": result["access_status"]} if "access_status" in result else {}),
+                **({"handoff": result["handoff"]} if "handoff" in result else {})}
 
     SECRET_NOTES = ("(saved as project credential ", "(model setup: ")
 
@@ -370,8 +402,10 @@ class Kernel:
         from assistant_kernel.core.i18n import t
         async with self.db.tx() as c:
             action = await one(c, """SELECT kind, payload FROM core.task_events WHERE project_id=%s
-                AND kind IN ('card_action','handoff_permission_lost') AND payload->>'item_id'=%s
+                AND kind IN ('card_action','handoff_permission_lost','correction_recheck') AND payload->>'item_id'=%s
                 ORDER BY event_id DESC LIMIT 1""", (pid, item_id))
+            if action and action['kind'] == 'correction_recheck':
+                return t('memory.recheck')
             if action and action['kind'] == 'handoff_permission_lost':
                 return t('mx.handoff_permission_lost')
             if action:
@@ -438,6 +472,22 @@ class Kernel:
             await c.execute("""UPDATE core.messages SET delivery_status=%s, external_event_id=COALESCE(%s, external_event_id)
                                WHERE message_id=%s""", ("sent" if ok else "failed", external_id, message_id))
 
+    async def memory_page(self, project_id, user_id, page=1):
+        """Owner-only transient display. Return a single page, never an outbox message."""
+        from assistant_kernel.core.executors.common import current_profile, charter
+        async with self.db.tx() as c:
+            await lock_project(c,project_id)
+            if not user_id or user_id != (await project_memory.policy(c,project_id)).get("owner_id"):
+                return i18n.t('gw.no_permission')
+            profile = await asyncio.to_thread(current_profile,self.settings,project_id,
+                                              dict(project_id=project_id,user_id=user_id))
+            title = await asyncio.to_thread(charter,self.settings,project_id)
+            body = (title + "\n" if title else "") + await project_memory.view(
+                c,project_id,user_id,profile,overview=True)
+            pages = max(1,(len(body)+1599)//1600)
+            index = min(max(page,1),pages)
+            return i18n.t('memory.page',page=index,pages=pages)+'\n'+body[(index-1)*1600:index*1600]
+
     async def start_evolution(self, project_id: str, *, origin: str = "user",
                               idempotency_key: str | None = None) -> dict[str, Any]:
         """Queue a self-evolution review: the PM reviews the last week, the user decides on its proposals."""
@@ -462,6 +512,9 @@ class Kernel:
             project_id = row["project_id"]
             async with self.db.tx() as c:
                 await lock_project(c, project_id)
+                cfg = await project_memory.policy(c,project_id)
+                waiting = bool(cfg) and any(r['strategy'] for r in
+                    (await project_memory.entries(c,project_id,cfg['owner_id'])).values())
                 due = await one(c, """
                 SELECT p.project_id FROM core.projects p WHERE p.project_id=%s
                   AND p.status='active' AND p.kind<>'chief_of_staff'
@@ -471,7 +524,7 @@ class Kernel:
                   AND NOT EXISTS (SELECT 1 FROM core.tasks t WHERE t.idempotency_key=%s)
                   AND NOT EXISTS (SELECT 1 FROM core.tasks t WHERE t.project_id=p.project_id AND t.kind='evolution'
                                     AND NOT (t.state = ANY(%s)))
-                  AND (EXISTS (SELECT 1 FROM core.messages m WHERE m.project_id=p.project_id AND m.direction='inbound'
+                  AND (%s OR EXISTS (SELECT 1 FROM core.messages m WHERE m.project_id=p.project_id AND m.direction='inbound'
                                  AND m.created_at > %s)
                        OR EXISTS (SELECT 1 FROM core.tasks t WHERE t.project_id=p.project_id AND t.kind <> 'evolution'
                                     AND t.updated_at > %s)
@@ -483,7 +536,7 @@ class Kernel:
                        OR EXISTS (SELECT 1 FROM core.iterations i WHERE i.project_id=p.project_id
                                     AND coalesce(i.expected_effect,'') <> ''
                                     AND (i.effect_status IS NULL OR i.effect_status='pending')))""",
-                                (project_id, f"evolution:{project_id}:{week_key}", list(rules.TERMINAL_STATES),
+                                (project_id, f"evolution:{project_id}:{week_key}", list(rules.TERMINAL_STATES),waiting,
                                  *([local - timedelta(days=7)] * 4)))
                 if due:
                     await machine.create_task(c, project_id, goal=i18n.t(EVOLUTION_GOAL),
@@ -492,12 +545,28 @@ class Kernel:
                     queued.append(project_id)
         return queued
 
+    async def check_missing_cursors(self) -> None:
+        """Record a gap once per revision. Never retry, close, or change the task here."""
+        query = f"""SELECT t.project_id,t.task_id,t.state_revision FROM core.tasks t
+            WHERE t.state=ANY(%s) AND {invariants.NO_CURSOR}
+            AND NOT EXISTS (SELECT 1 FROM core.task_events e WHERE e.task_id=t.task_id
+                AND e.kind='cursor_missing' AND e.payload->>'revision'=t.state_revision::text)"""
+        async with self.db.tx() as c:
+            rows = await all_rows(c, query, (list(rules.ACTIVE_STATES),))
+        for row in rows:
+            async with self.db.tx() as c:
+                await lock_project(c, row["project_id"])
+                if await one(c, query + " AND t.task_id=%s AND t.state_revision=%s FOR UPDATE",
+                             (list(rules.ACTIVE_STATES), row["task_id"], row["state_revision"])):
+                    await event(c, row["project_id"], "cursor_missing", task_id=row["task_id"],
+                                revision=row["state_revision"])
+
     async def expire_idle_tasks(self, days: int = IDLE_DAYS) -> list[str]:
         """Tasks waiting for the user with no word or click from the user for `days` end on their own, so the
         project's next task can start (ROUND5 D23). Returns their ids."""
         async with self.db.tx() as c:
             idle = await all_rows(c, """
-                SELECT t.task_id, t.project_id FROM core.tasks t
+                SELECT t.task_id, t.project_id, t.state_revision FROM core.tasks t
                 WHERE t.state = 'awaiting_user' AND t.updated_at < now() - make_interval(days => %s)
                   AND NOT EXISTS (SELECT 1 FROM core.messages m WHERE m.task_id = t.task_id
                                   AND m.direction = 'inbound' AND m.created_at > now() - make_interval(days => %s))""",
@@ -507,7 +576,17 @@ class Kernel:
             async with self.db.tx() as c:
                 await lock_project(c, row["project_id"])
                 task = await machine.load_task(c, row["task_id"])
-                if task["state"] != "awaiting_user":
+                if task["state"] != "awaiting_user" or task["state_revision"] != row["state_revision"]:
+                    continue
+                item = cards.task_item(await cards.open_card(c, row["project_id"]), task["task_id"])
+                if not item:
+                    continue  # A missing cursor is not an unanswered owner decision.
+                if cards.dependency(item):
+                    # This dependency is not unanswered user input. Escalate once per live item.
+                    noticed = await one(c, """SELECT 1 FROM core.task_events WHERE task_id=%s
+                        AND kind='internal_wait_due' AND payload->>'item'=%s""", (task["task_id"],item["item_id"]))
+                    if not noticed:
+                        await event(c, row["project_id"], "internal_wait_due", task_id=task["task_id"], item=item["item_id"])
                     continue
                 from assistant_kernel.core.executors.delivery import require_publication_stopped
                 try:
@@ -824,9 +903,10 @@ class Kernel:
     async def routing_project_ids(self, exclude: str) -> list[str]:
         return [r["project_id"] for r in await self.routing_projects(exclude)]
 
-    async def active_task(self, project_id: str) -> dict[str, Any] | None:
+    async def active_task(self, project_id: str, *, check_cursor=False) -> dict[str, Any] | None:
         async with self.db.tx() as c:
-            return await one(c, "SELECT * FROM core.tasks WHERE project_id=%s AND state = ANY(%s)",
+            progress = f", ({invariants.NO_CURSOR}) AS cursor_missing" if check_cursor else ""
+            return await one(c, f"SELECT t.*{progress} FROM core.tasks t WHERE project_id=%s AND state = ANY(%s)",
                              (project_id, list(rules.ACTIVE_STATES)))
 
     async def save_draft(self, project_id: str, task_id, answers: dict[str, Any]) -> None:
@@ -929,6 +1009,13 @@ class Kernel:
                         FOR UPDATE OF r SKIP LOCKED LIMIT 1)
                     RETURNING *""",
                     (worker_id, uuid.uuid4(), lease_seconds, *conditions, project['project_id']))
+                if run and run['task_id'] and run['input'].get('owner_review'):
+                    review = await machine.load_task(c,run['task_id'])
+                    if not await project_memory.live(c,review):
+                        await machine.close(c,review,'cancelled','review_withdrawn')
+                        await c.execute("UPDATE core.runs SET status='cancelled',ended_at=now() WHERE run_id=%s",
+                                        (run['run_id'],))
+                        return None
                 if run and pilot_worker:
                     run['pilot_binding'] = await one(c, '''UPDATE core.pilot_threads SET holder=%s, holder_token=%s
                         WHERE project_id=%s AND holder IS NULL AND NOT paused RETURNING generation, native_id,
@@ -1010,15 +1097,37 @@ class Kernel:
             held = await self._held(c, run)
             pilot = await one(c, '''SELECT * FROM core.pilot_threads WHERE project_id=%s AND holder=%s
                                   FOR UPDATE''', (held['project_id'], held['run_id']))
+            if pilot and result.get('review_not_started') and not result.get('pilot_receipt'):
+                from assistant_kernel.core import design_checks
+                if (not design_checks.isolated(held) or not held['input']['design_check'].get('scope')
+                        or pilot['holder_token'] != held['claim_token'] or held['cancel_requested']):
+                    raise ValueError('Invalid preflight result')
+                # No model process was launched. Release just this lease, leaving shared native_id intact.
+                await c.execute("""UPDATE core.pilot_threads SET holder=NULL,holder_token=NULL
+                                WHERE project_id=%s AND holder=%s AND holder_token=%s""",
+                                (held['project_id'],held['run_id'],held['claim_token']))
+                await self._fail(c, held, {'type': 'review_preflight', 'reason': result['review_not_started']},
+                                 retryable=False)
+                return
             if pilot:
                 info = result.get('pilot_receipt') or {}
                 reused_retired = pilot['generation'] > 1 and not pilot['native_id'] and await one(c,
                     """SELECT 1 FROM core.personnel_decisions WHERE project_id=%s AND approved
                     AND proposal ? 'next_generation' AND proposal->>'old_native_id'=%s LIMIT 1""",
                     (held['project_id'],info.get('native_id')))
+                from assistant_kernel.core import design_checks
+                isolated = design_checks.isolated(held)
+                if isolated:
+                    # This reader owns a lease, never the shared session. A fresh session must
+                    # never become the next author session, including on a rejected result.
+                    session_ok = (result.get("session_id") == info.get("native_id")
+                                  and await design_checks.session_is_new(
+                                      c, held, info.get("native_id"), pilot["native_id"]))
+                else:
+                    session_ok = not pilot["native_id"] or info.get("native_id") == pilot["native_id"]
                 if (reused_retired or held['cancel_requested'] or pilot['paused'] or pilot['holder_token'] != held['claim_token']
                     or info.get('generation') != pilot['generation'] or not info.get('native_id')
-                    or (pilot['native_id'] and info['native_id'] != pilot['native_id'])):
+                    or not session_ok):
                     await self._fail(c, held, {'type': 'pilot_receipt_rejected'}, retryable=False)
                     return
                 role_id, work_id = self.pilot_assignment(held)
@@ -1028,6 +1137,8 @@ class Kernel:
                 expected_sha = (held['input'].get('trial_sha') if held['purpose']=='skill_trial'
                                 else (registered or {}).get('config_sha256'))
                 if (not registered or expected_sha != info.get('config_sha256') or
+                        (isolated and (held['input']['config_sha256'] != expected_sha
+                                       or held['input']['generation'] != pilot['generation'])) or
                         stage_slot and (stage_slot['config_sha256'] != info.get('config_sha256') or
                                         stage_slot['generation'] != pilot['generation'])):
                     await self._fail(c, held, {'type': 'pilot_role_changed'}, retryable=False)
@@ -1049,7 +1160,8 @@ class Kernel:
             try:
                 async with c.transaction():
                     accepted = await machine.on_result(c, held, result, settings=self.settings)
-                    if accepted is not False and result.get('role_memory_proposal') and not result.get('invalid_output'):
+                    if (accepted is not False and result.get('role_memory_proposal') and not result.get('invalid_output')
+                        and not (pilot and isolated)):
                         from assistant_kernel.core import role_memory
                         owner = None
                         if pilot and held['purpose'] != 'skill_trial':
@@ -1067,7 +1179,8 @@ class Kernel:
                                 accepted_run=excluded.accepted_run, receipt=excluded.receipt''',
                                 (held['project_id'], role_id, work_id, held['run_id'], Jsonb(info['work'])))
                         await c.execute('''UPDATE core.pilot_threads SET native_id=%s,holder=NULL,holder_token=NULL
-                            WHERE project_id=%s''', (None if result.get('role_memory_sha') else info['native_id'], held['project_id']))
+                            WHERE project_id=%s''', (pilot['native_id'] if isolated else
+                            (None if result.get('role_memory_sha') else info['native_id']), held['project_id']))
             except machine.InvalidStageReceipt as exc:
                 if pilot and stage_slot:
                     await self._return_stage_receipt(c, held, exc, pilot, None if result.get('role_memory_sha') else info['native_id'])

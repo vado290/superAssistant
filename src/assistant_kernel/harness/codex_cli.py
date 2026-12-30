@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import json
 import hashlib
+import platform
+import subprocess
+import tempfile
+import shutil
 import os
 import re
 import tomli
@@ -38,6 +42,41 @@ class CodexTurnResult:
     final_text: str
 
 
+def _runtime_file(command: str) -> Path | None:
+    """Grant the sandbox just the installed re-exec binary, never its parent or the provider home."""
+    raw = shutil.which(command)
+    if not raw or platform.system() != "Linux":
+        return None
+    wrapper = Path(raw).resolve()
+    with wrapper.open("rb") as stream:
+        if stream.read(4) == b"\x7fELF":
+            return wrapper
+    # Match the distribution's version selector. The launcher itself remains in charge.
+    local = wrapper.parent.parent / ".local"
+    pointer = local / "codex.current"
+    selected = pointer.read_text().splitlines() if pointer.is_file() else []
+    arch = {"arm64": "aarch64"}.get(platform.machine(), platform.machine())
+    for pin in ([selected[0]] if selected and selected[0] else []) + ["codex"]:
+        vendor = local / pin / "vendor" / f"{arch}-unknown-linux-musl"
+        for name in ("codex/codex", "bin/codex"):
+            target = (vendor / name).resolve()
+            if target.name == "codex" and target.is_file() and os.access(target, os.X_OK):
+                with target.open("rb") as stream:
+                    if stream.read(4) == b"\x7fELF":
+                        return target
+    return None
+
+
+def _generation_flags(cwd: Path, access: str, binary: Path | None) -> list[str]:
+    paths = {":minimal": "read", str(cwd): access}
+    if binary:
+        paths[str(binary)] = "read"
+    fs = ", ".join(json.dumps(p) + "=" + json.dumps(mode) for p, mode in paths.items())
+    return ["-c", 'default_permissions="kernel_generation"',
+            "-c", "permissions.kernel_generation.filesystem={ " + fs + " }",
+            "-c", "permissions.kernel_generation.network.enabled=true", "-c", 'approval_policy="never"']
+
+
 class CodexCliHarness:
     """Runs Codex with one persistent CODEX_HOME per project.
 
@@ -46,6 +85,31 @@ class CodexCliHarness:
     """
 
     name = "codex_cli"
+
+    def preflight_review(self, cwd: Path, expected: dict[str, str]) -> dict:
+        """No model, resume, project config or credentials. Read only Kernel-created snapshots."""
+        binary = _runtime_file(self.codex_binary)
+        if not binary or set(expected) != {"task_contract.md", "solution_design.md"}:
+            raise ValueError("unknown review runtime or packet")
+        with tempfile.TemporaryDirectory(prefix="kernel-check-") as home:
+            tmp = Path(home) / "tmp"
+            tmp.mkdir()
+            env = {"HOME": home, "CODEX_HOME": home, "TMPDIR": str(tmp),
+                   "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+            def invoke(*args):
+                try:
+                    return subprocess.run([str(binary), *args], cwd=cwd, env=env, timeout=20,
+                                          capture_output=True, check=True, text=True).stdout
+                except (subprocess.SubprocessError, OSError) as exc:
+                    raise ValueError("review sandbox startup or read failed") from exc
+            version = invoke("--version").strip()
+            output = invoke("sandbox", *_generation_flags(cwd, "read", binary),
+                            "--", "/usr/bin/sha256sum", *expected)
+            observed = {line.split()[1]: line.split()[0] for line in output.splitlines()
+                        if len(line.split()) == 2}
+            if observed != expected:
+                raise ValueError("review snapshot hash mismatch")
+            return {"version": version, "sha256": observed, "read_only": True}
     _MCP_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
     def __init__(
@@ -127,10 +191,7 @@ class CodexCliHarness:
             if request.permission_profile or request.writable_roots or request.scoped_tools or request.sandbox not in ('read-only','workspace-write'):
                 raise ValueError('Generation-bound work requires a single local permission boundary')
             access = 'write' if request.sandbox == 'workspace-write' else 'read'
-            runtime_overrides.extend(['-c', 'default_permissions="kernel_generation"',
-                '-c', 'permissions.kernel_generation.filesystem={ ":minimal"="read", '
-                + json.dumps(str(request.cwd)) + '=' + json.dumps(access) + ' }',
-                '-c', 'permissions.kernel_generation.network.enabled=true', '-c', 'approval_policy="never"'])
+            runtime_overrides.extend(_generation_flags(request.cwd, access, _runtime_file(self.codex_binary)))
         elif request.permission_profile:
             if not re.fullmatch(r"kernel_run_[A-Za-z0-9_]+", request.permission_profile):
                 raise ValueError("invalid pinned Codex permission profile")

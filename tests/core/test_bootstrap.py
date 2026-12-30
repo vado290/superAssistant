@@ -266,3 +266,32 @@ async def test_creation_checks_specific_targets_before_reservation(kernel, sim, 
         assert (await sim.task(task["task_id"]))["state"] == "completed"
         async with kernel.db.tx() as c:
             assert (await one(c, "SELECT lifecycle_state FROM core.project_lifecycle WHERE project_id='sales-report'"))["lifecycle_state"] == "ready"
+
+
+@pytest.mark.parametrize("kind,delivery", [("business", "vault-files"), ("business", "git-repo"),
+                                           ("chief_of_staff", "vault-files")])
+def test_shared_question_policy_at_creation_and_refresh(kernel_settings, kind, delivery, monkeypatch):
+    from assistant_kernel.core.executors import bootstrap
+    from assistant_kernel.core.executors.job import load_product_agent
+
+    monkeypatch.setattr(bootstrap, "init_repository", lambda *args: False)
+    project = "new-example"
+    spec = dict(project_id=project, display_name="Example", purpose="Example reports",
+                delivery=delivery, project_kind=kind, capabilities=["git_delivery"] if delivery == "git-repo" else [])
+    write_project_files(kernel_settings, spec)
+    vault = kernel_settings.data_root / "vaults" / project
+    for role in ("pm", "supervisor"):
+        config = load_agent(kernel_settings, project, role, project_kind=kind,
+                            stage="build" if role == "pm" else None, purpose="evaluate" if role == "supervisor" else None)
+        assert "assistant-user-questions@1.9.0" in config.skill_labels
+        assert "Do not ask the user to find a run ID" in config.skills_text
+        assert "assistant-task-continuity@2.24.0" in config.skill_labels
+    if kind == "business" and delivery == "vault-files":
+        for role in ("build", "review"):
+            assert f"stage-{role}-method@1.4.0" in load_product_agent(kernel_settings, project, role).skill_labels
+    path = skills.agent_skill_dir(vault, "pm") / "assistant-user-questions" / "SKILL.md"
+    custom = path.read_text("utf-8") + "\nProject-specific approval rule.\n"
+    path.write_text(custom, "utf-8")
+    result = skills.sync_templates(vault, skills.project_config(vault)["capabilities"], "next", kind)
+    assert "assistant-user-questions" in result["kept"] and path.read_text("utf-8") == custom
+    assert not result["installed"] and not result["refreshed"]

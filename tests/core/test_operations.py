@@ -74,6 +74,8 @@ async def test_waiting_independent_chat_preserves_question_card(kernel, sim):
     task = await start_operation(kernel)
     sim.script("pm_turn", pm("needs_input", questions=[{"id": "period", "text": "Which period?"}]))
     await sim.step()
+    sim.script("supervisor:evaluate", dict(decision="ask_user", question_routes=[dict(covers=["period"], route="user")]))
+    await sim.step()
     item = await sim.item("p1")
     receipt = await kernel.receive("p1", role="pm", text="What else is running?")
     assert receipt["action"] == "triage"
@@ -190,6 +192,8 @@ async def test_analysis_carries_prior_artifacts_into_fresh_session(kernel, kerne
     run = await kernel.claim("worker", run_types=("pm_turn",))
     ctx = ExecutionContext(kernel, {"settings": kernel_settings, "harness": fake_harness})
     await kernel.complete(run, await execute_pm(run, ctx))
+    sim.script("supervisor:evaluate", dict(decision="ask_user", question_routes=[dict(covers=["label"], route="user")]))
+    await sim.step()
     await kernel.act("p1", (await sim.item("p1"))["item_id"], "submit", {"answers": {"label": "Total"}})
     def finish(request):
         assert request.physical_session_id is None
@@ -333,3 +337,42 @@ def test_operation_brief_cannot_authorize_external_model_setup():
                 "model_plan": [{"purpose": "new-external-call"}]}}}
     with pytest.raises(ValueError, match="standard approved design"):
         operations.authority(task)
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+async def test_operation_separates_technical_check_from_user_choice(kernel, sim, mixed):
+    from assistant_kernel.core import cards
+    task = await start_operation(kernel)
+    questions = [{"id": "tech", "text": "Find runtime log", "handoff": "internal"}]
+    if mixed:
+        questions.append({"id": "scope", "text": "Choose product", "handoff": "user"})
+    sim.script("pm_turn", pm("needs_input", questions=questions))
+    await sim.step()
+    run = await kernel.claim("worker")
+    assert run["input"]["reason"] == "pm_questions" and run["input"]["pm_questions"] == questions
+    routes = [dict(covers=["tech"], route="internal", producer="Maintenance",
+                   receipt_kind="internal", condition="Maintenance")]
+    if mixed:
+        routes.append(dict(covers=["scope"], route="user"))
+    await kernel.complete(run, dict(decision="wait_for_receipt", receipt_kind="internal",
+                                    condition="Maintenance", question_routes=routes))
+    item = await sim.item("p1")
+    assert item["content"]["question_batch"]["question_routes"] == routes
+    if mixed:
+        assert item["content"]["questions"] == [dict(questions[1], covers=["scope"], required=True)]
+        with pytest.raises(ValueError, match="scope"):
+            await kernel.act("p1", item["item_id"], "submit", {"answers": {"scope": " "}})
+        assert await sim.item("p1") == item and not await kernel.claim("missing")
+        await kernel.act("p1", item["item_id"], "submit", {"answers": {"scope": "Report"}})
+        with pytest.raises(cards.StaleItem):
+            await kernel.act("p1", item["item_id"], "submit", {"answers": {"scope": "Report"}})
+        follow = await kernel.claim("pm")
+        assert follow["run_type"] == "pm_turn" and follow["input"]["original_answers"] == {"scope": "Report"}
+    else:
+        assert cards.internal_wait(item)
+        assert not cards.actionable(await kernel.card("p1"))
+    assert not await kernel.claim("extra")
+    current = await sim.task(task["task_id"])
+    assert current["stage"] == "operate" and current["source_message_id"] == task["source_message_id"]
+    assert current["approvals"] == task["approvals"] and not operations.authorized(current)
+    await sim.assert_consistent()

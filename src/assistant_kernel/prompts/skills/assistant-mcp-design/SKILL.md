@@ -2,9 +2,11 @@
 name: assistant-mcp-design
 description: Design or review project MCP servers and atomic tools — transport, lifecycle, manifest, agent binding, permissions, approvals and start-up verification; use only when the task involves MCP.
 metadata:
-  version: "1.4.0"
-  load: {roles: [pm], stages: [design, build], on_demand: true}
+  version: "1.6.0"
+  load: {roles: [pm, design, build], stages: [design, build], on_demand: true}
   changelog:
+    - "1.6.0 2026-12-24 Keep service permissions and delivery proofs separate from tool discovery"
+    - "1.5.0 2026-12-24 Compare official MCP and SDK coverage before new implementation"
     - "1.4.0 2026-10-23 Written in English, the skills' source language (ROUND6, 0.46.0)"
     - "2026-10-16 Read on demand (only name and purpose listed in the prompt); content not yet rewritten for core v6 — any old process terms and output fields in it give way to assistant-project-agent and the output requirements"
 ---
@@ -42,14 +44,10 @@ receipts.
 
 ## Files and configuration
 
-A project MCP lives in `mcp/<server-id>/`. It must contain `mcp-manifest.yaml` and the actual server entry point; tools,
-services and tests are created only when they have content — no empty folders. An agent configuration only references
-approved servers and lists the enabled tools; it never stores credential values or arbitrary outside commands.
-
-One candidate contains the MCP code, the manifest and every affected agent configuration. A new tool cannot change a tool
-catalogue already initialised in the current LLM turn; after the release, the next turn's resolver produces a new
-`ResolvedExecutionPlan`, pins the MCP source snapshot and injects it. Tool names exposed to the LLM within one plan must
-be unique; on a conflict, refuse to resolve or use a stable alias configured beforehand — never guess automatically.
+Use the project's supported registration and deployment flow. Verify manifest support, endpoint ownership,
+the actual tool allowlist and the runtime's credential boundary before specifying files. When a managed
+manifest is required, ship it and all affected registration changes with the candidate. Never assume release
+alone injects tools into an existing or new turn. Verify discovery and access from an authorized client.
 
 The prompt tells the LLM whether each server is local STDIO or shared HTTP, its lifecycle and failure semantics, but never
 exposes credentials or sensitive endpoints. A STDIO start-up failure and an HTTP network failure must be told apart; when
@@ -61,3 +59,22 @@ The implementation verifies at least import, initialize, tools/list, a normal ca
 a timeout and a bounded shutdown. An HTTP service update first passes health and tool-catalogue checks on a temporary port,
 then switches or restarts; on failure the old service stays. The review checks that the manifest, the actual tools/list
 and the agent's enabled tools match exactly.
+
+## Reuse and evidence
+
+Before writing a wrapper, list each required operation, official MCP tool or SDK method, supported account
+and product, permission, history limit, pagination, freshness and evidence status. Compare the existing project
+adapter. Reuse a matching tool where possible. If it can also trade, transfer assets or change account settings,
+do not forward that broader authority. Expose only the approved read operations. Do not assume that an agent
+sub-account is the user's main account or that trades include all unfilled or cancelled orders.
+Record which parts are reused, what is still missing and the evidence. Add local code only for those gaps,
+such as cross-source normalization, coverage reporting, local retention and restart recovery. Verify actual MCP
+initialization, tool discovery, calls, rejection of disallowed actions and failure isolation separately. For local
+HTTP check the host binding, browser Origin and direct reachability from other containers on a shared network.
+
+## Service and integration evidence
+Prefer verified official read operations where available. Compare coverage and authorization before
+adding custom tools. Separate discovery, capability, execution, persistence, notification and delivery.
+Scope access to the approved project and operation. Distinguish configured routes from actual visibility
+and delivery. Bound retries, reconcile ambiguous outcomes and never replay a possible external effect
+without evidence. Test integrations with isolated fixtures before requesting live verification.

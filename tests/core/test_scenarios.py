@@ -643,6 +643,28 @@ async def test_relay_that_drops_a_pm_question_falls_back_to_raw(kernel, sim):
     await execute_next(kernel, sim, task_id, "requirements")
     sim.script("pm_turn", pm("needs_input", questions=[{"id": "q1", "text": "A?"}, {"id": "q2", "text": "B?"}]))
     sim.script("supervisor:evaluate", relay("q1"))
-    await sim.drain()
+    await sim.step()
+    first = await sim.step()
+    assert await sim.item("p1", task_id) is None
+    async with kernel.db.tx() as c:
+        runs = await all_rows(c, "SELECT run_type, status FROM core.runs WHERE task_id=%s", (task_id,))
+        assert [(r["run_type"], r["status"]) for r in runs if r["status"] == "queued"] == [("supervisor", "queued")]
+        assert all(r["run_type"] != "role_turn" for r in runs)
+    retry = await kernel.claim("retry")
+    assert retry["run_id"] == first["run_id"] and retry["error"]["type"] == "invalid_result"
+    assert "q2" in retry["error"]["message"]
+    await kernel.complete(retry, relay("q1", "q2"))
     item = await sim.item("p1", task_id)
-    assert item["origin"] == "kernel" and [q["id"] for q in item["content"]["questions"]] == ["q1", "q2"]
+    assert [q["id"] for q in item["content"]["pm_questions"]] == ["q1", "q2"]
+    assert [q["covers"] for q in item["content"]["questions"]] == [["q1"], ["q2"]]
+    with pytest.raises(ValueError, match="c_q2"):
+        await kernel.act("p1", item["item_id"], "submit", {"answers": {"c_q1": "A"}})
+    assert await sim.item("p1", task_id) == item and not await kernel.claim("missing")
+    values = {"answers": {"c_q1": "A", "c_q2": "B"}}
+    await kernel.act("p1", item["item_id"], "submit", values)
+    with pytest.raises(StaleItem):
+        await kernel.act("p1", item["item_id"], "submit", values)
+    run = await kernel.claim("pm")
+    assert run["run_type"] == "pm_turn" and run["input"]["original_answers"] == {"q1": "A", "q2": "B"}
+    assert not await kernel.claim("duplicate")
+    await sim.assert_consistent()

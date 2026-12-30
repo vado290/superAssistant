@@ -36,7 +36,9 @@ def basis(task):
 
 
 def output_contract(role):
-    common = 'Return JSON with outcome completed and a nonempty summary, or needs_pm with question and progress. '
+    common = ('Return JSON with outcome completed and a nonempty summary, or needs_pm with question and progress. '
+              'Use handoff="internal" for unavailable technical inputs, checks and staff work. '
+              'Use handoff="user" only for an essential user choice or private input. ')
     if role == 'release':
         return common + 'Cite the supplied bundle_sha, review_sha and validation_sha. Summarize release scope, verification and risks for the approval card.'
     if role == 'review':
